@@ -1,3 +1,4 @@
+Là một blueprint về định tuyến
 Kubernetes cung cấp khả năng mạng phức tạp hơn nhiều so với chỉ chạy container đơn lẻ. Bạn sẽ học về:
 
 ![[Pasted image 20261107005517.png]]

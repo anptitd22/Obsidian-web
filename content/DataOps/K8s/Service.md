@@ -6,6 +6,10 @@
 
 ![[Pasted image 20261103003458.png]]
 
+Có 3 loại Service:
+- Load Balance
+- ClusterIP
+- NodePort
 ### Headless Service
 
 ![[Pasted image 20261108004050.png]]
