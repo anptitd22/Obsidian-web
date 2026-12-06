@@ -151,3 +151,5 @@ tags:
     4. Copy dữ liệu từ phân vùng snapshot ra nơi lưu trữ an toàn.
         
     5. Unmount snapshot.
+
+>Việc thực hiện backup có thể gây khóa toàn bảng nếu không bật `--single-transaction`

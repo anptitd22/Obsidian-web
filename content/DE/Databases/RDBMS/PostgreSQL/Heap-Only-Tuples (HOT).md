@@ -42,9 +42,7 @@ HOT là cơ chế cho phép tạo tuple mới ngay trong trang (page) chứa tup
 - **Khuyến nghị:** Giảm `fillfactor` (ví dụ: `80` hoặc `70`) trên các bảng có tần suất `UPDATE` cao để chừa khoảng trống (headroom) cho tuple mới nằm cùng page:
     
 
-SQL
-
-```
+```sql
 ALTER TABLE table_name SET (fillfactor = 80);
 -- Cần VACUUM FULL hoặc REINDEX/pg_repack để áp dụng cấu trúc trang mới
 ```
@@ -53,9 +51,7 @@ ALTER TABLE table_name SET (fillfactor = 80);
 
 Theo dõi tỷ lệ HOT update qua system catalog `pg_stat_all_tables`:
 
-SQL
-
-```
+```sql
 SELECT 
     relname,
     n_tup_upd,
