@@ -10,7 +10,7 @@ Phần này cung cấp định nghĩa chắc chắn về các khái niệm cốt
 
 Trino là một công cụ truy vấn phân tán xử lý dữ liệu song song trên nhiều máy chủ. Có hai loại máy chủ Trino: máy chủ điều phối (coordinator) và máy chủ công tác (worker). Các phần sau đây mô tả các máy chủ này và các thành phần khác trong kiến ​​trúc của Trino.
 
-
+![[trino_architecture.png]]
 
 ### Cluster
 
@@ -62,7 +62,7 @@ Nguồn dữ liệu cung cấp dữ liệu để Trino truy vấn. Cấu hình [
 
 Trino có thể truy vấn nhiều loại dữ liệu bằng cách sử dụng một giao diện chung gọi là SPI ([service provider interface (SPI)](https://trino.io/docs/current/develop/spi-overview.html)), cho phép công cụ cốt lõi xử lý các tương tác với từng nguồn dữ liệu như nhau và qua các API tiêu chuẩn. Mỗi đầu nối sau đó phải triển khai SPI, bao gồm việc hiển thị metadata, số liệu thống kê, vị trí dữ liệu và thiết lập một hoặc nhiều kết nối với nguồn dữ liệu cơ bản.
 
-![alt text](images/Tools/Trino/trino_SPI.png)
+![[trino_SPI.png]]
 
 Mỗi catalog sử dụng một connectorcụ thể. Nếu bạn xem xét tệp cấu hình catalog, bạn sẽ thấy rằng mỗi tệp đều chứa thuộc tính bắt buộc `connector.name` với giá trị xác định connector.
 
@@ -84,15 +84,15 @@ Bảng là một tập hợp các hàng không được sắp xếp, được t�
 
 ## Query execution model
 
-![alt text](images/Tools/Trino/trino_query_plan.png)
+![[trino_query_plan.png]]
 
-![alt text](images/Tools/Trino/trino_query_plan2.png)
+![[trino_query_plan2.png]]
 
-![alt text](images/Tools/Trino/trino_stage_to_task.png)
+![[trino_stage_to_task.png]]
 
-![alt text](images/Tools/Trino/trino_task.png)
+![[trino_task.png]]
 
-![alt text](images/Tools/Trino/trino_splits.png)
+![[trino_splits.png]
 
 Trino thực thi các câu lệnh SQL và chuyển các câu lệnh này thành các truy vấn, được thực thi trên một cụm phân tán gồm các coordinator và worker.
 
