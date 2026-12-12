@@ -2,7 +2,7 @@ Học qua MapReduce và mối liên hệ giữa hadoop và sự ra đời của 
 
 Học qua kiến trúc của spark thông qua [[Cluster Mode Overview]]
 
-Đọc qua các khái niệm về [[RDDs]], [[SparkSQL]], [[Partitioning]], [[Join Strategies]], [[Checkpointing]], [[Adaptive Query Execution (AQE)]], [[UDF]]
+Đọc qua các khái niệm về [[RDDs]], [[SparkSQL]], [[DE/Tools/Spark/Get Started/Partitioning]], [[Join Strategies]], [[Checkpointing]], [[Adaptive Query Execution (AQE)]], [[UDF]]
 
 Hiểu về cơ chế [[Serialization]]
 
@@ -12,7 +12,7 @@ Hiểu về cơ chế lập lịch như [[Job Scheduling]]
 
 Theo dõi thông qua [[Monitoring and Instrumentation]]
 
-Bảo mật thông qua [[Security]]
+Bảo mật thông qua [[DE/Tools/Spark/Get Started/Security]]
 
 Deploy trong [[Kubernetes]]
 

@@ -1,0 +1,20 @@
+### 1. Hai trụ cột nền tảng của Apache Flink
+
+Mọi ứng dụng Flink đều được xây dựng dựa trên hai cơ chế cốt lõi ở tầng runtime:
+
+- **Stateful Stream Processing (Xử lý luồng có trạng thái):** Thay vì xử lý từng sự kiện một cách độc lập rồi quên ngay, Flink cho phép lưu giữ và cập nhật trạng thái (_state_ — như bộ đếm, tổng tích lũy, lịch sử phiên) ngay trong quá trình luồng dữ liệu chạy qua, đi kèm cơ chế chịu lỗi (_Fault Tolerance_) để đảm bảo dữ liệu nhất quán khi có sự cố. Đây là nền tảng cho **Data Pipelines & ETL**.
+    
+- **Timely Stream Processing (Xử lý luồng theo thời gian):** Flink quản lý chặt chẽ khái niệm thời gian (phân biệt thời điểm sự kiện phát sinh _Event Time_ và thời điểm hệ thống nhận được _Processing Time_), giúp xử lý chính xác các bản ghi đến muộn hoặc sai thứ tự. Đây là nền tảng cho **Streaming Analytics**.
+    
+### 2. Bốn tầng trừu tượng (APIs) của Flink (Từ thấp lên cao)
+
+Flink thiết kế 4 tầng API từ thấp (linh hoạt tối đa, can thiệp sâu) đến cao (ngắn gọn, dễ viết, tự động tối ưu). Sơ đồ trên minh họa mối quan hệ xếp lớp và sự đánh đổi giữa **tính biểu đạt (expressiveness)** và **sự ngắn gọn (conciseness)**:
+
+![[Pasted image 20261213031724.png]]
+
+| **Tầng API**            | **Mức độ trừu tượng**                      | **Cách lập trình & Đặc điểm chính**                                                                                                                                                                                                                      | **Khi nào nên dùng**                                                                                                                               |
+| ----------------------- | ------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **1. Process Function** | **Thấp nhất** (nhúng trong DataStream API) | Can thiệp trực tiếp vào từng sự kiện (event) từ một hoặc nhiều luồng; tự quản lý `State` thủ công và đăng ký bộ hẹn giờ (_callback_) theo **Event Time** hoặc **Processing Time**.                                                                       | Cần xây dựng logic nghiệp vụ đặc thù, phức tạp mà các toán tử có sẵn không đáp ứng được.                                                           |
+| **2. DataStream API**   | **Core API** (Trung bình)                  | Xử lý cả luồng vô hạn (_unbounded/stream_) và hữu hạn (_bounded/batch_). Cung cấp sẵn các khối biến đổi chuẩn (`map`, `filter`, `join`, `aggregate`, `window`, `state`). Dữ liệu là các class/object của ngôn ngữ (Java, Scala, Python).                 | Xây dựng pipeline xử lý luồng tiêu chuẩn, cần kiểm soát luồng dữ liệu theo kiểu hướng đối tượng và có thể gọi xuống `Process Function` khi cần.    |
+| **3. Table API**        | **Cao** (DSL khai báo hướng bảng)          | Xoay quanh khái niệm **Dynamic Table** (bảng thay đổi liên tục theo luồng dữ liệu) có Schema rõ ràng. Lập trình theo kiểu **khai báo (Declarative)**: chỉ định _muốn làm gì_ (`select`, `join`, `groupBy`) thay vì viết code chi tiết _làm như thế nào_. | Muốn viết ít code hơn, tận dụng được **bộ tối ưu hóa (Optimizer)** tự động của Flink, hỗ trợ UDF và chuyển đổi qua lại mượt mà với DataStream API. |
+| **4. SQL**              | **Cao nhất**                               | Tương đồng với Table API về ngữ nghĩa và khả năng biểu đạt, nhưng viết hoàn toàn bằng câu lệnh truy vấn SQL chuẩn. Có thể truy vấn trực tiếp trên các bảng đã định nghĩa ở Table API.                                                                    | Phân tích dữ liệu thời gian thực, ETL chuẩn hóa bằng SQL hoặc kết hợp với Table API trong cùng một ứng dụng.                                       |

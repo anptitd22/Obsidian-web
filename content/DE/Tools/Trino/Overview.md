@@ -8,6 +8,8 @@ Vì nhiều thành viên trong cộng đồng gọi Trino là cơ sở dữ li�
 
 Trino là một công cụ được thiết kế để truy vấn hiệu quả khối lượng dữ liệu khổng lồ bằng các truy vấn phân tán. Nếu bạn làm việc với hàng terabyte hoặc petabyte dữ liệu, rất có thể bạn đang sử dụng các công cụ tương tác với Hadoop và HDFS. Trino được thiết kế như một giải pháp thay thế cho các công cụ truy vấn HDFS bằng các pipeline của các tác vụ MapReduce, chẳng hạn như Hive hoặc Pig, nhưng Trino không chỉ giới hạn ở việc truy cập HDFS. Trino có thể và đã được mở rộng để hoạt động trên nhiều loại nguồn dữ liệu khác nhau, bao gồm cơ sở dữ liệu quan hệ truyền thống và các nguồn dữ liệu khác như Cassandra.
 
+Trino là một công cụ truy vấn tuân thủ chuẩn ANSI SQL. Việc tuân thủ tiêu chuẩn này cho phép người dùng Trino tích hợp các công cụ dữ liệu yêu thích của họ, bao gồm các công cụ BI và ETL, với bất kỳ nguồn dữ liệu nào.
+
 Trino được thiết kế để xử lý kho dữ liệu và phân tích: phân tích dữ liệu, tổng hợp lượng lớn dữ liệu và tạo báo cáo. Các khối lượng công việc này thường được phân loại là Online Analytical Processing (OLAP).
 
 [[DE/Tools/Trino/Architecture|Architecture]]
