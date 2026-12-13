@@ -1,1 +1,1 @@
-Multi-threading trên python thường được dùng cho [[Executor]] hay các tác vụ I/O bound do bị giới hạn bởi GIL nên hạn chế các tác vụ CPU bound
+Multi-threading trên python thường được dùng cho [[Python/Executor]] hay các tác vụ I/O bound do bị giới hạn bởi GIL nên hạn chế các tác vụ CPU bound

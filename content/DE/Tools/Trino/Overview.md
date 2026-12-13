@@ -14,3 +14,16 @@ Trino được thiết kế để xử lý kho dữ liệu và phân tích: phâ
 
 [[DE/Tools/Trino/Architecture|Architecture]]
 
+[[DE/Tools/Trino/Connector/Overview|Connector_Overview]]
+
+[[UDFs]]
+
+[[Fault-tolerant execution]]
+
+[[DE/Tools/Trino/Pushdown|Pushdown]]
+
+[[Distributed sort]], [[Dynamic filtering]], [[Cost-Based Optimizations]]
+
+[[Resource groups]]
+
+[[DE/Tools/Trino/Security|Security]]
