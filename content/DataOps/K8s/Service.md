@@ -10,6 +10,7 @@ Có 3 loại Service:
 - Load Balance
 - ClusterIP
 - NodePort
+- External Name
 ### Headless Service
 
 ![[Pasted image 20261108004050.png]]

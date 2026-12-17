@@ -3,7 +3,7 @@
 **Mục đích sử dụng:**
     
 - Thao tác trực tiếp với **RDD (Resilient Distributed Datasets)**.
-        
+    
 - Cần can thiệp vào các tác vụ, cấu hình hoặc cơ chế điều phối cấp thấp (low-level operations).
 
 Ví dụ:
