@@ -92,7 +92,7 @@ Bảng là một tập hợp các hàng không được sắp xếp, được t�
 
 ![[trino_task.png]]
 
-![[trino_splits.png]
+![[trino_splits.png]]
 
 Trino thực thi các câu lệnh SQL và chuyển các câu lệnh này thành các truy vấn, được thực thi trên một cụm phân tán gồm các coordinator và worker.
 
@@ -108,6 +108,8 @@ Khi Trino phân tích cú pháp một statement, nó sẽ chuyển đổi statem
 
 Sự khác biệt giữa câu lệnh (statement) và truy vấn (query) rất đơn giản. Câu lệnh có thể được hiểu là văn bản SQL được truyền đến Trino, trong khi truy vấn đề cập đến cấu hình và các thành phần được khởi tạo để thực thi câu lệnh đó. Truy vấn bao gồm các stages, tasks, splits, connectors và các thành phần và nguồn dữ liệu khác hoạt động phối hợp để tạo ra kết quả.
 
+> Stages > Tasks > Splits
+
 ### Stage
 
 Khi Trino thực thi một truy vấn, nó sẽ chia quá trình thực thi thành một hệ thống phân cấp các stages. Ví dụ: nếu Trino cần tổng hợp dữ liệu từ một tỷ hàng được lưu trữ trong Hive, nó sẽ tạo một stage gốc để tổng hợp đầu ra của nhiều stages khác, tất cả đều được thiết kế để triển khai các phần khác nhau của một kế hoạch truy vấn phân tán. 
@@ -118,7 +120,9 @@ Hệ thống phân cấp các stage tạo nên một truy vấn giống như m�
 
 Như đã đề cập ở phần trước, các stage mô hình hóa một phần cụ thể của kế hoạch truy vấn phân tán, nhưng bản thân các giai đoạn (stages) không thực thi trên các Trino worker. Để hiểu cách một giai đoạn được thực thi, bạn cần hiểu rằng một stage được triển khai như một chuỗi các tác vụ (tasks) được phân bổ trên một mạng lưới các Trino worker.  
 
-Task là "work horse" trong kiến ​​trúc Trino khi một kế hoạch truy vấn phân tán được phân tách thành một chuỗi các stages, sau đó được chuyển đổi thành các nhiệm vụ (task), rồi sau đó thực hiện hoặc xử lý các splits. Một task Trino có đầu vào và đầu ra, và cũng giống như một stage (có thể được thực thi song song bởi một chuỗi các tasks), một task được thực thi song song với một chuỗi các trình điều khiển (drivers).
+Task là "work horse" trong kiến ​​trúc Trino khi một query plan phân tán được phân tách thành một chuỗi các stages, sau đó được chuyển đổi thành các nhiệm vụ (task), rồi sau đó thực hiện hoặc xử lý các splits. Một task Trino có đầu vào và đầu ra, và cũng giống như một stage (có thể được thực thi song song bởi một chuỗi các tasks), một task được thực thi song song với một chuỗi các trình điều khiển (drivers).
+
+> 1 task được thực hiện trên 1 threading
 
 ### Split
 
@@ -133,7 +137,7 @@ Bonus (tóm gọn) : Split trong Trino đại diện cho một đơn vị dữ l
 
 ### Driver
 
-Mỗi task chứa một hoặc nhiều trình điều khiển (driver) song song. Các trình điều khiển này tác động lên dữ liệu và kết hợp các toán tử (operator) để tạo ra đầu ra, sau đó được tổng hợp bởi một task và chuyển đến một task khác ở một stage khác. Trình điều khiển là một chuỗi các thể hiện toán tử, hoặc bạn có thể hình dung trình điều khiển như một tập hợp các toán tử vật lý trong bộ nhớ. Đây là mức độ song song thấp nhất trong kiến ​​trúc Trino. Một trình điều khiển có một đầu vào và một đầu ra.
+Mỗi task chứa một hoặc nhiều trình điều khiển (driver) song song. Các driver này tác động lên dữ liệu và kết hợp các toán tử (operator) để tạo ra đầu ra, sau đó được tổng hợp bởi một task và chuyển đến một task khác ở một stage khác. Driver là một chuỗi các thể hiện operator, hoặc bạn có thể hình dung driver như một tập hợp các toán tử vật lý trong bộ nhớ. Đây là mức độ song song thấp nhất trong kiến ​​trúc Trino. Một driver có một đầu vào và một đầu ra.
 
 ### Operator
 

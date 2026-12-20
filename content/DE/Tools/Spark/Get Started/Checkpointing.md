@@ -8,1017 +8,174 @@ description: Learn how checkpoint() works, why long execution plans become expen
 tags:
   - Spark
 ---
-Checkpointing saves an intermediate result and truncates its previous lineage, reducing dependency-chain complexity and avoiding the need to recompute the entire upstream chain for subsequent operations.
+### 1. Bản chất: checkpoint giải quyết vấn đề gì?
 
-Learn how `checkpoint()` works, why long execution plans become expensive, and when reliable or local checkpointing makes sense in production PySpark applications.
+Spark xử lý dữ liệu theo kiểu **lazy**. Mỗi transformation không chạy ngay mà được nối thêm vào một "công thức" gọi là **lineage**. Với DataFrame, công thức này là **logical plan**.
 
-### Introduction: What Happens When Your Spark Lineage Becomes Too Long?
+Lineage có hai tác dụng: Spark biết cần tính gì, và khi mất một partition thì Spark **tính lại** được từ nguồn.
 
-Imagine building a PySpark pipeline that repeatedly transforms a DataFrame over hundreds of iterations.
+Vấn đề xuất hiện khi công thức trở nên quá dài:
 
-Each iteration depends on the previous result. As the computation grows, Spark must manage an increasingly complex chain of dependencies.
+|Triệu chứng|Nguyên nhân|
+|---|---|
+|Driver mất rất lâu trước khi job chạy|Catalyst phải analyze và optimize một plan khổng lồ|
+|Lỗi `StackOverflowError`|Plan hoặc lineage quá sâu (thường gặp trong vòng lặp)|
+|Mất một executor, job chạy lại rất lâu|Phải tính lại cả chuỗi dài từ đầu|
+|`explain()` in ra hàng nghìn dòng|Plan phình to sau mỗi vòng lặp|
 
-Conceptually, the pipeline looks like this:
-
-```
-Source Data
-
-    |
-
-Transformation 1
-
-    |
-
-Transformation 2
-
-    |
-
-Transformation 3
-
-    |
-
-    ...
-
-    |
-
-Transformation 100
-
-    |
-
-Final Result
-```
-
-This dependency chain is called **lineage**.
-
-Lineage is one of Spark's strengths: if a partition is lost, Spark can often recompute it from the original data and transformations.
-
-But extremely long lineages can become problematic. They can increase planning overhead, make iterative workloads harder to manage, and cause expensive recomputation when intermediate results are lost.
-
-This is where checkpointing becomes useful.
+**Checkpoint = tính kết quả, ghi ra storage, rồi cắt đứt lineage.**  
+DataFrame trả về sau checkpoint "quên" toàn bộ quá khứ. Với Spark, nó chỉ còn là dữ liệu đọc từ thư mục checkpoint.
 
 ```
-Before checkpointing
-
-Source → A → B → C → D → E → F → G
-
-After checkpointing
-
-Source → A → B → C
-
-                  |
-
-             CHECKPOINT
-
-                  |
-
-                  D → E → F → G
+Trước:  Source → T1 → T2 → ... → T200 → (plan khổng lồ)
+Sau:    [Checkpoint data] → T201 → ...    (plan ngắn gọn)
 ```
 
-Checkpointing saves an intermediate result and allows Spark to truncate the dependency chain for subsequent computation.
+---
 
-The central idea is simple:
+### 2. Hai loại checkpoint
 
-> ***Caching helps reuse computed data. Checkpointing creates a durable boundary in the computation so Spark no longer needs the entire previous lineage to produce the checkpointed result.***
+| |`checkpoint()` (Reliable)|`localCheckpoint()`|
+|---|---|---|
+|Lưu ở đâu|Thư mục checkpoint (HDFS, S3, ADLS...)|Bộ nhớ/disk của executor (block manager)|
+|Cần `setCheckpointDir`?|✅ Bắt buộc|❌ Không|
+|Tốc độ|Chậm hơn vì ghi ra storage ngoài|Nhanh hơn|
+|Chịu lỗi|✅ Executor chết vẫn đọc lại được|❌ Executor chết thì **mất dữ liệu**, và không tính lại được vì lineage đã bị cắt|
+|Dùng khi|Production, pipeline quan trọng|Chỉ cần cắt plan; job ngắn và chấp nhận rủi ro|
 
-In this tutorial, we'll explore reliable checkpointing, local checkpointing, practical PySpark examples, and the mistakes that matter in production.
+```python
+spark.sparkContext.setCheckpointDir("s3a://bucket/checkpoints/")
 
-If you're finding this series useful, **follow GeekyCodes and subscribe by email** so you don't miss the upcoming tutorials on Spark internals, performance optimization, and production data engineering.
-
-### 1\. What Is Checkpointing in Apache Spark?
-
-Checkpointing is a mechanism for saving a computed dataset to a checkpoint location and truncating its previous dependency chain.
-
-Spark supports checkpointing for both RDDs and DataFrames, although their APIs differ.
-
-For DataFrames, the primary methods are:
-
-```
-df.checkpoint()
+df_ckpt  = df.checkpoint()          # reliable, eager=True mặc định
+df_local = df.localCheckpoint()     # local,    eager=True mặc định
 ```
 
-and:
+> ⚠️ **Theo tôi, đây là điểm nguy hiểm nhất của localCheckpoint:** nếu cluster bật **dynamic allocation**, executor có thể bị thu hồi khi rảnh, và dữ liệu checkpoint trên đó mất theo. Job sẽ fail mà không có cách nào tính lại.
 
-```
-df.localCheckpoint()
-```
+---
 
-The distinction is important:
+### 3. Eager và Lazy
 
-- `checkpoint()` uses a configured checkpoint directory and provides a reliable checkpoint.
-- `localCheckpoint()` uses the caching subsystem on executors and is not reliable in the same way.
-
-The official [PySpark DataFrame checkpoint documentation](https://spark.apache.org/docs/latest/api/python/reference/pyspark.sql/api/pyspark.sql.DataFrame.checkpoint.html) describes checkpointing as a way to truncate the logical plan, particularly for iterative algorithms whose plans can grow substantially.
-
-### A simple example
-
-```
-df = spark.read.parquet("sales/")
-
-filtered_df = df.filter("amount > 1000")
-
-checkpointed_df = filtered_df.checkpoint()
+```python
+df.checkpoint(eager=True)   # mặc định: chạy job và ghi dữ liệu NGAY LÚC GỌI
+df.checkpoint(eager=False)  # chỉ đánh dấu, ghi khi có action sau đó
 ```
 
-Conceptually, Spark materializes the intermediate result into the configured checkpoint directory. The returned DataFrame can then be used without depending on the original transformation chain in the same way.
+- **Eager** dễ kiểm soát vì ranh giới checkpoint chắc chắn đã có khi dòng code chạy xong. Nên dùng mặc định.
+- **Lazy** chỉ hữu ích khi muốn gộp việc ghi checkpoint vào một action có sẵn. Tuy nhiên rất dễ nhầm là "đã checkpoint" trong khi thực ra chưa.
 
-**Important:** Reliable DataFrame checkpointing is eager by default. Calling `checkpoint()` without arguments triggers the checkpoint computation rather than merely marking the DataFrame for later persistence.
+**Khác biệt quan trọng giữa DataFrame và RDD:**
 
-### 2\. Why Does Spark Need Checkpointing?
+- `DataFrame.checkpoint()` là eager theo mặc định, nên hoạt động như một action.
+- `RDD.checkpoint()` **chỉ đánh dấu**. Phải gọi trước action đầu tiên, và dữ liệu chỉ được ghi khi action đó chạy.
 
-Consider an iterative algorithm.
-
-Each iteration updates a DataFrame using the previous iteration's result:
-
+```python
+rdd.checkpoint()        # đánh dấu
+rdd.count()             # lúc này mới ghi
+rdd.isCheckpointed()    # True
 ```
-result = initial_df
 
+---
+
+### 4. Checkpoint, Cache/Persist và Write rồi Read
+
+Đây là phần hay bị hỏi phỏng vấn nhất:
+
+| |Cache / Persist|Checkpoint|Write Parquet rồi Read lại|
+|---|---|---|---|
+|Mục đích chính|**Tái sử dụng** dữ liệu|**Cắt lineage**|Cắt lineage và lưu lâu dài|
+|Cắt lineage?|❌ Không, vẫn giữ plan gốc|✅ Có|✅ Có|
+|Khi mất dữ liệu|Tính lại từ lineage|Đọc lại file checkpoint|Đọc lại file|
+|Lazy?|Lazy, cần action|Eager (mặc định)|Eager|
+|Vòng đời|Kết thúc cùng app hoặc `unpersist()`|File **còn lại** sau khi app kết thúc|Tự quản lý|
+|Kiểm soát|Thấp|Trung bình|Cao (format, partition, path)|
+
+**Cách nhớ:**
+
+- Tính lại **tốn kém** và dùng lại nhiều lần → **cache**.
+- **Bản thân chuỗi phụ thuộc** là vấn đề → **checkpoint**.
+
+> 💡 **Quan điểm cá nhân:** trong production, nhiều team (tôi cũng vậy) thường thay checkpoint bằng **`df.write.parquet(path)` rồi `spark.read.parquet(path)`**. Cách này có cùng hiệu quả cắt lineage, nhưng mình kiểm soát được đường dẫn, format, partitioning và lịch dọn dẹp. File còn đọc được bằng tool khác để debug, và có thể dùng lại khi chạy lại job.
+
+---
+
+### 5. Các "bẫy" ít được nhắc đến
+
+**① Dữ liệu có thể bị tính hai lần.**  
+Với RDD, Spark chạy một job để tính kết quả, rồi một job khác tính lại để ghi checkpoint, trừ khi RDD đã được persist. Vì vậy tài liệu RDD khuyên **persist trước khi checkpoint**:
+
+python
+
+```python
+rdd.persist()
+rdd.checkpoint()
+rdd.count()
+```
+
+Với DataFrame phức tạp, nếu thấy job checkpoint chạy lâu bất thường, hãy kiểm tra trong Spark UI xem có bị tính lại không.
+
+**② File checkpoint KHÔNG tự xóa.**  
+Mặc định `spark.cleaner.referenceTracking.cleanCheckpoints = false`, nên thư mục checkpoint sẽ phình mãi. Cách xử lý:
+
+- bật config đó thành `true`, hoặc
+- đặt lifecycle policy trên S3/ADLS, hoặc
+- tự xóa thư mục cuối job.
+
+**③ Thư mục checkpoint phải là storage dùng chung.**  
+Đường dẫn local kiểu `/tmp/ckpt` chỉ chạy được ở local mode. Trên cluster, mọi executor phải ghi và đọc được thư mục này, nên cần HDFS, S3 hoặc ADLS.
+
+**④ Phải dùng DataFrame được TRẢ VỀ.**
+
+
+```python
+df.checkpoint()              # ❌ sai: df vẫn mang plan cũ
+df = df.checkpoint()         # ✅ đúng
+```
+
+**⑤ Không nhầm với checkpoint của Structured Streaming.**  
+`option("checkpointLocation", ...)` trong streaming là một khái niệm **khác hẳn**: nó lưu offset và state để job streaming khôi phục được (exactly-once). Nó không phải để cắt lineage.
+
+---
+
+### 6. Pattern điển hình: vòng lặp
+
+
+```python
+spark.sparkContext.setCheckpointDir("s3a://bucket/ckpt/")
+
+df = initial_df
 for i in range(100):
-
-    result = result.withColumn(
-
-        "score",
-
-        result["score"] * 1.01
-
-    )
+    df = update(df)            # join / agg / withColumn...
+    if (i + 1) % 10 == 0:      # cắt plan định kỳ
+        df = df.checkpoint()
 ```
 
-This is a simplified example of a growing transformation chain.
+**Chọn tần suất checkpoint:**
 
-Conceptually:
+- Quá dày thì tốn I/O ghi liên tục.
+- Quá thưa thì plan vẫn phình to.
+- Cách làm thực tế: đo thời gian mỗi vòng. Khi thấy thời gian **tăng dần theo số vòng** (dấu hiệu plan đang phình), đó là lúc cần checkpoint. Thường bắt đầu thử với khoảng 5 đến 20 vòng một lần.
 
-```
-Iteration 1
+**Những trường hợp nên dùng:** thuật toán lặp (PageRank, ALS, connected components, GraphFrames), vòng lặp `withColumn`/`union` nhiều lần, pipeline có hàng chục join nối tiếp nhau.
 
-    |
+---
 
-Iteration 2
+### 7. Khi nào KHÔNG nên checkpoint
 
-    |
+- Pipeline ngắn, plan bình thường: checkpoint chỉ thêm I/O vô ích.
+- Vấn đề thực chất là **tính lại nhiều lần** chứ không phải plan dài: hãy dùng cache.
+- Plan dài do code viết chưa tốt, ví dụ gọi `withColumn` 200 lần: hãy gộp thành **một `select(...)`** trước khi nghĩ đến checkpoint.
 
-Iteration 3
+---
 
-    |
+### 8. Tóm tắt nhanh
 
-   ...
-
-    |
-
-Iteration 100
-```
-
-In real iterative workloads, transformations can be much more complex, involving joins, filters, aggregations, graph operations, or multiple branches.
-
-As the chain grows, Spark may need to manage a large logical plan.
-
-Checkpointing can establish a boundary:
-
-```
-Iterations 1–25
-
-       |
-
-       v
-
-  CHECKPOINT
-
-       |
-
-       v
-
-Iterations 26–50
-
-       |
-
-       v
-
-  CHECKPOINT
-
-       |
-
-       v
-
-Iterations 51–75
-
-       |
-
-       v
-
-  CHECKPOINT
-
-       |
-
-       v
-
-Iterations 76–100
-```
-
-Instead of maintaining one ever-growing dependency chain, subsequent computation can start from checkpointed intermediate results.
-
-### When is this useful?
-
-- Iterative algorithms.
-- Graph processing.
-- Repeated transformations that create increasingly large plans.
-- Long-running pipelines where lineage management becomes a problem.
-- Workloads where recomputing an extensive upstream dependency chain is expensive.
-
-Checkpointing is not required for every Spark job. It is most useful when the benefits of truncating lineage justify the cost of writing and materializing the intermediate data.
-
-### 3\. Understanding Lineage: The Foundation of Checkpointing
-
-Before looking at code, let's understand the concept checkpointing changes.
-
-Suppose you build a pipeline:
-
-```
-df = spark.read.parquet("transactions/")
-
-step1 = df.filter("amount > 0")
-
-step2 = step1.withColumn(
-
-    "amount_with_tax",
-
-    step1["amount"] * 1.18
-
-)
-
-step3 = step2.filter(
-
-    "amount_with_tax > 1000"
-
-)
-```
-
-Spark tracks the dependencies required to produce `step3`.
-
-Conceptually:
-
-```
-Parquet Source
-
-      |
-
-    Filter
-
-      |
-
-  withColumn
-
-      |
-
-    Filter
-
-      |
-
-  Final Result
-```
-
-If an intermediate partition is unavailable, Spark may be able to reconstruct it using the source and the required transformations.
-
-This is useful, but the dependency chain can become expensive to manage when it grows very large.
-
-Checkpointing creates a new starting point:
-
-```
-Parquet Source
-
-      |
-
-    Filter
-
-      |
-
-  withColumn
-
-      |
-
-    Filter
-
-      |
-
-  CHECKPOINT
-
-      |
-
-  Checkpointed Data
-
-      |
-
-  New Transformations
-```
-
-After reliable checkpointing completes, Spark can use the checkpointed data instead of tracing the entire original lineage to compute subsequent results.
-
-### 💡 Going Deeper
-
-Checkpointing does not mean that Spark stops using execution plans altogether. It changes the dependencies of the checkpointed result. Spark still optimizes and executes subsequent transformations using its normal execution machinery.
-
-### 4\. Types of Checkpointing in Spark
-
-There are two primary checkpointing approaches to understand in PySpark.
-
-Let's examine both.
-
-### 5\. Reliable Checkpointing with checkpoint()
-
-Reliable checkpointing saves the computed result to the configured checkpoint directory.
-
-The location should be accessible to the Spark application and appropriate for your deployment. In a distributed production environment, use a reliable shared filesystem or supported distributed storage location rather than assuming that a path on the driver's local machine is accessible to all workers.
-
-### Step 1: Configure the checkpoint directory
-
-```
-spark.sparkContext.setCheckpointDir(
-
-    "s3a://my-bucket/spark-checkpoints/"
-
-)
-```
-
-The example assumes that your Spark environment has the necessary S3 filesystem configuration, credentials, and dependencies.
-
-You can also use an appropriate HDFS or other supported checkpoint location.
-
-### Step 2: Read the source data
-
-```
-df = spark.read.parquet(
-
-    "s3a://my-bucket/transactions/"
-
-)
-```
-
-### Step 3: Apply transformations
-
-```
-from pyspark.sql.functions import col
-
-transformed_df = (
-
-    df
-
-    .filter(col("amount") > 0)
-
-    .withColumn(
-
-        "amount_with_tax",
-
-        col("amount") * 1.18
-
-    )
-
-    .filter(col("amount_with_tax") > 1000)
-
-)
-```
-
-### Step 4: Checkpoint the result
-
-```
-checkpointed_df = transformed_df.checkpoint()
-```
-
-By default, `eager=True`, so the checkpoint is computed immediately.
-
-### Step 5: Continue processing
-
-```
-final_df = checkpointed_df.groupBy(
-
-    "region"
-
-).sum("amount_with_tax")
-```
-
-The resulting computation can use the checkpointed data as its input rather than relying on the entire upstream transformation chain.
-
-### The complete workflow
-
-```
-Source Data
-
-     |
-
-Transformations
-
-     |
-
-Checkpoint Computation
-
-     |
-
-Reliable Checkpoint Files
-
-     |
-
-Checkpointed DataFrame
-
-     |
-
-More Transformations
-
-     |
-
-Final Output
-```
-
-### ⚡ Performance Tip
-
-Checkpointing introduces real work: Spark must compute the data and write it to storage. Use it when reducing lineage complexity or avoiding expensive recomputation is worth that additional cost.
-
-### 6\. What Does eager=True Mean?
-
-The DataFrame checkpoint API accepts an `eager` parameter.
-
-```
-checkpointed_df = df.checkpoint(eager=True)
-```
-
-With eager checkpointing, Spark computes and saves the checkpoint as part of the call.
-
-By contrast:
-
-```
-checkpointed_df = df.checkpoint(eager=False)
-```
-
-requests lazy checkpointing.
-
-With lazy checkpointing, the checkpoint is not immediately materialized. Its execution is deferred until a later action requires the data.
-
-For example:
-
-```
-spark.sparkContext.setCheckpointDir(
-
-    "s3a://my-bucket/spark-checkpoints/"
-
-)
-
-checkpointed_df = df.checkpoint(eager=False)
-
-# A later action triggers execution
-
-checkpointed_df.count()
-```
-
-For most introductory and production examples, **eager checkpointing is easier to reason about** because the checkpoint boundary is materialized immediately.
-
-If you use lazy checkpointing, verify that the checkpoint has actually been materialized before relying on it as a completed checkpoint.
-
-### 7\. Local Checkpointing with localCheckpoint()
-
-Local checkpointing also truncates lineage, but it uses the executor-side caching subsystem rather than a reliable checkpoint directory.
-
-Example:
-
-```
-local_df = transformed_df.localCheckpoint()
-```
-
-Like `checkpoint()`, `localCheckpoint()` defaults to `eager=True`.
-
-The advantage is that it can avoid the overhead of writing a reliable checkpoint to distributed storage.
-
-The disadvantage is reliability.
-
-If an executor fails and the local checkpoint data becomes unavailable, Spark may be unable to reconstruct the lost data from the truncated lineage.
-
-### Visual comparison
-
-Reliable checkpoint:
-
-```
-Transformations
-
-      |
-
-      v
-
-Checkpoint Files
-
-(reliable storage)
-
-      |
-
-      v
-
-Subsequent Computation
-```
-
-Local checkpoint:
-
-```
-Transformations
-
-      |
-
-      v
-
-Executor-side Storage
-
-      |
-
-      v
-
-Subsequent Computation
-```
-
-The second approach can be faster in suitable workloads, but the storage does not provide the same recovery guarantees.
-
-The official [PySpark localCheckpoint documentation](https://spark.apache.org/docs/latest/api/python/reference/pyspark.sql/api/pyspark.sql.DataFrame.localCheckpoint.html) explicitly warns that local checkpoints are not reliable.
-
-### When should you use local checkpointing?
-
-Consider it when:
-
-- Lineage truncation is important.
-- The overhead of reliable checkpoint storage is undesirable.
-- The workload can tolerate the increased failure risk.
-- Executor lifecycle and storage behavior are understood.
-
-Avoid treating local checkpointing as a drop-in replacement for reliable checkpointing in critical production pipelines.
-
-### 8\. Checkpointing vs Caching vs Persistence
-
-These three concepts are related, but they solve different problems.
-
-Consider the following:
-
-```
-df.cache()
-```
-
-This requests persistence for reuse.
-
-```
-df.persist()
-```
-
-This requests persistence and allows explicit storage-level selection.
-
-```
-checkpointed_df = df.checkpoint()
-```
-
-This creates a checkpointed result and truncates the previous lineage.
-
-### Remember this distinction
-
-```
-CACHE / PERSIST
-
-      |
-
-      v
-
-Keep computed data for reuse
-
-CHECKPOINT
-
-      |
-
-      v
-
-Save computed data and truncate lineage
-```
-
-Caching and persistence do not, by themselves, replace the original lineage with a reliable checkpoint.
-
-For a deeper explanation, read the previous tutorials on **Caching** and **Persistence in Apache Spark**.
-
-### 9\. A Practical Example: Iterative DataFrame Processing
-
-Let's consider a simplified iterative transformation workload.
-
-```
-from pyspark.sql import SparkSession
-
-from pyspark.sql.functions import col
-
-spark = (
-
-    SparkSession.builder
-
-    .appName("CheckpointingExample")
-
-    .getOrCreate()
-
-)
-
-spark.sparkContext.setCheckpointDir(
-
-    "s3a://my-bucket/spark-checkpoints/"
-
-)
-
-df = spark.read.parquet(
-
-    "s3a://my-bucket/transactions/"
-
-)
-
-result = df
-
-for iteration in range(10):
-
-    result = result.withColumn(
-
-        "adjusted_amount",
-
-        col("amount") * (1 + 0.01 * (iteration + 1))
-
-    )
-
-    if (iteration + 1) % 5 == 0:
-
-        result = result.checkpoint()
-
-result.show(10, truncate=False)
-```
-
-This example establishes a checkpoint after every five iterations.
-
-Conceptually:
-
-```
-Initial DataFrame
-
-       |
-
-Iterations 1–5
-
-       |
-
-   CHECKPOINT
-
-       |
-
-Iterations 6–10
-
-       |
-
-   CHECKPOINT
-
-       |
-
-Final Result
-```
-
-**A technical caveat:** This example illustrates periodic lineage truncation, not a useful business calculation. Each iteration replaces `adjusted_amount` using the original `amount` column, so it does not cumulatively update the previous iteration's value. Real iterative algorithms must define their update logic carefully.
-
-Also, checkpointing every five iterations is only an illustrative choice. The right frequency depends on plan growth, computation cost, checkpoint I/O, and failure-recovery requirements.
-
-### 10\. Checkpointing RDDs
-
-Spark also supports checkpointing at the RDD level.
-
-Unlike the DataFrame API, the RDD API uses a different pattern: mark the RDD for checkpointing before the action that materializes it.
-
-```
-sc = spark.sparkContext
-
-sc.setCheckpointDir(
-
-    "s3a://my-bucket/spark-checkpoints/"
-
-)
-
-rdd = sc.parallelize(range(1000))
-
-processed_rdd = rdd.map(
-
-    lambda x: x * 2
-
-)
-
-processed_rdd.checkpoint()
-
-# Trigger execution and materialize the checkpoint
-
-processed_rdd.count()
-
-print(processed_rdd.isCheckpointed())
-
-print(processed_rdd.getCheckpointFile())
-```
-
-The important details are:
-
-1. Configure the checkpoint directory.
-2. Call `checkpoint()` on the RDD before its materializing action.
-3. Trigger an action.
-4. Inspect the checkpoint status or file location if needed.
-
-The RDD documentation recommends persisting an RDD before checkpointing when appropriate, so Spark can reuse computed partitions instead of recomputing them just to write the checkpoint.
-
-See the official [RDD programming guide](https://spark.apache.org/docs/latest/rdd-programming-guide.html) for details.
-
-### 11\. How Checkpointing Affects the Execution Plan
-
-Suppose a pipeline has many transformations:
-
-```
-Source
-
-  |
-
-Filter
-
-  |
-
-Join
-
-  |
-
-Aggregation
-
-  |
-
-Window Function
-
-  |
-
-More Transformations
-
-  |
-
-Final Result
-```
-
-The execution and dependency structure can become complicated, particularly in iterative applications.
-
-After checkpointing an intermediate result:
-
-```
-Source
-
-  |
-
-Filter
-
-  |
-
-Join
-
-  |
-
-Aggregation
-
-  |
-
-CHECKPOINT
-
-  |
-
-Checkpointed Data
-
-  |
-
-Window Function
-
-  |
-
-More Transformations
-
-  |
-
-Final Result
-```
-
-The downstream computation can use the checkpointed data as its starting point.
-
-### 💡 Going Deeper: Logical Plans vs Lineage
-
-For DataFrames, Spark uses structured logical and physical plans. Checkpointing can truncate the logical plan as well as establish a new dependency boundary for the computed result.
-
-These concepts are related, but not identical to the RDD lineage and stage structure used by Spark's execution engine.
-
-Checkpointing does not guarantee that every downstream operation will become faster. It is most valuable when the reduction in plan complexity or recomputation outweighs the cost of materializing the checkpoint.
-
-For more detail, see the official [DataFrame checkpoint API](https://spark.apache.org/docs/latest/api/python/reference/pyspark.sql/api/pyspark.sql.DataFrame.checkpoint.html).
-
-### 12\. Common Checkpointing Mistakes
-
-### Mistake 1: Forgetting to configure the checkpoint directory
-
-Incorrect:
-
-```
-checkpointed_df = df.checkpoint()
-```
-
-when no checkpoint directory has been configured.
-
-For reliable DataFrame checkpointing, configure the directory first:
-
-```
-spark.sparkContext.setCheckpointDir(
-
-    "s3a://my-bucket/spark-checkpoints/"
-
-)
-
-checkpointed_df = df.checkpoint()
-```
-
-Make sure the location is accessible and writable.
-
-### Mistake 2: Checkpointing every transformation
-
-Checkpointing has a cost.
-
-If you checkpoint after every operation, the pipeline may spend too much time materializing intermediate results.
-
-Instead, checkpoint at meaningful boundaries where lineage growth or recovery requirements justify it.
-
-### Mistake 3: Assuming local checkpointing is fault-tolerant
-
-```
-df.localCheckpoint()
-```
-
-is not equivalent to a reliable checkpoint. Executor loss can make local checkpoint data unavailable.
-
-### Mistake 4: Confusing checkpointing with caching
-
-Caching is primarily about reuse. Checkpointing is primarily about lineage truncation.
-
-Choose based on the problem you are trying to solve.
-
-### Mistake 5: Choosing a checkpoint frequency without measurement
-
-A checkpoint interval that works for one pipeline may be wasteful in another.
-
-Measure plan growth, execution time, checkpoint-write overhead, and recovery needs.
-
-### Mistake 6: Using an unsuitable storage location
-
-A checkpoint path that is local to one machine may be inappropriate for a distributed cluster.
-
-Use storage that fits your deployment architecture and reliability requirements.
-
-### 13\. How to Decide Whether Checkpointing Is Necessary
-
-Use this practical decision process:
-
-```
-Is the lineage or plan becoming expensive to manage?
-
-                  |
-
-          ┌───────┴────────┐
-
-          |                |
-
-         No               Yes
-
-          |                |
-
-   Avoid unnecessary   Is lineage truncation
-
-    checkpointing       actually needed?
-
-                           |
-
-                    ┌──────┴──────┐
-
-                    |             |
-
-                   No            Yes
-
-                    |             |
-
-               Tune the plan   Choose checkpoint
-
-               or pipeline    strategy
-
-                                  |
-
-                         ┌────────┴────────┐
-
-                         |                 |
-
-                  Reliability needed?   Risk acceptable?
-
-                         |                 |
-
-                     Reliable          Local checkpoint
-
-                     checkpoint
-```
-
-Before introducing checkpointing, consider whether a simpler transformation pipeline, fewer unnecessary iterations, or better data layout could solve the problem.
-
-Checkpointing is a useful tool, not a substitute for sound pipeline design.
-
-### 14\. Production Checklist
-
-Before deploying checkpointing in a production Spark job, verify the following:
-
-- The checkpoint directory is configured and writable.
-- The storage location is appropriate for a distributed environment.
-- The workload has a genuine lineage-management or recovery requirement.
-- Checkpointing frequency is based on measurement rather than guesswork.
-- The cost of writing checkpoint data is acceptable.
-- Local checkpointing is used only when its reliability trade-off is acceptable.
-- Checkpoint storage capacity and lifecycle are managed.
-- The resulting plan and execution time are validated.
-- Failure behavior has been considered.
-- The application has been tested under realistic cluster conditions.
-
-### 15\. Common Interview Questions
-
-### 1\. What is checkpointing in Apache Spark?
-
-Checkpointing saves an intermediate result and truncates its previous lineage, reducing dependency-chain complexity and avoiding the need to recompute the entire upstream chain for subsequent operations.
-
-### 2\. Why is checkpointing useful for iterative algorithms?
-
-Iterative algorithms can repeatedly extend their dependency chains. Checkpointing periodically materializes results and prevents lineage or logical-plan growth from becoming unmanageable.
-
-### 3\. What is the difference between checkpoint() and localCheckpoint()?
-
-`checkpoint()` uses a configured checkpoint directory and provides a reliable checkpoint. `localCheckpoint()` uses executor-side caching storage and sacrifices reliability for lower overhead.
-
-### 4\. Is checkpointing an action?
-
-For DataFrames, `checkpoint()` defaults to `eager=True`, which materializes the checkpoint immediately. It can also be called with `eager=False`. For RDDs, `checkpoint()` marks the RDD, and an action is needed to materialize the checkpoint.
-
-### 5\. Does checkpointing improve performance automatically?
-
-No. It adds computation and storage I/O. It can improve workloads where reducing lineage complexity or avoiding expensive recomputation outweighs those costs.
-
-### 6\. Does caching truncate lineage?
-
-No. Caching and persistence retain computed data for reuse, but they do not provide the same lineage-truncation semantics as checkpointing.
-
-### 7\. Where should reliable checkpoints be stored?
-
-In a location suitable for the deployment, typically a reliable shared or distributed filesystem accessible to the Spark application.
-
-### 8\. When would you avoid checkpointing?
-
-For short, straightforward pipelines where lineage is manageable and the checkpoint's materialization cost would outweigh its benefits.
-
-### 9\. Can a local checkpoint be lost?
-
-Yes. Because local checkpoint data is held through executor-side storage, executor loss can make the data unavailable.
-
-### 10\. How would you choose a checkpoint interval?
-
-I would profile the workload, monitor plan growth and recomputation costs, measure checkpoint I/O, and choose a boundary that balances execution overhead against reliability and lineage-management needs.
-
-### Key Takeaways
-
-- **Checkpointing truncates lineage** by saving an intermediate result.
-- Reliable checkpointing uses a configured checkpoint directory.
-- `DataFrame.checkpoint()` is eager by default.
-- `DataFrame.localCheckpoint()` uses executor-side caching storage and is not reliable against loss of that data.
-- RDD checkpointing uses a different API pattern and must be materialized by an action.
-- Checkpointing is particularly useful for iterative algorithms and long dependency chains.
-- Caching and persistence are primarily about reuse; checkpointing is about lineage truncation.
-- Checkpointing introduces storage and execution overhead, so use it selectively.
-- Measure the results rather than assuming checkpointing automatically makes a job faster.
-
-### The Mental Model to Remember
-
-```
-CACHE / PERSIST
-
-       |
-
-       v
-
-Reuse computed data
-
-CHECKPOINT
-
-       |
-
-       v
-
-Save an intermediate result
-
-       |
-
-       v
-
-Truncate previous lineage
-
-       |
-
-       v
-
-Continue from the checkpoint
-```
-
-**The production rule:** Use caching when repeated computation is expensive. Use checkpointing when the dependency chain itself becomes a problem.
-
-- **Caching in Apache Spark:** Reuse computed data to avoid unnecessary recomputation.
-- **Persistence in Apache Spark:** Choose storage levels for retaining intermediate data.
-- **Spark Architecture:** Understand how Spark executes jobs, stages, and tasks.
-- **Lazy Evaluation in Apache Spark:** Understand when transformations actually execute.
+- **Checkpoint = materialize dữ liệu và cắt lineage/logical plan.**
+- `checkpoint()` đáng tin cậy, cần `setCheckpointDir` và storage dùng chung.
+- `localCheckpoint()` nhanh nhưng **không chịu lỗi**, nên cẩn thận với dynamic allocation.
+- DataFrame checkpoint **eager** theo mặc định. RDD checkpoint chỉ đánh dấu, cần một action để ghi.
+- **Cache dùng để tái sử dụng, checkpoint dùng để cắt lineage.** Cache không cắt lineage.
+- Luôn gán lại: `df = df.checkpoint()`.
+- File checkpoint không tự xóa, nên cần chính sách dọn dẹp.
+- Trong production, **write Parquet rồi read lại** thường là lựa chọn dễ kiểm soát hơn.
+- Checkpoint của Structured Streaming là một khái niệm khác, không liên quan.

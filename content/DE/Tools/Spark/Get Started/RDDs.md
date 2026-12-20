@@ -5,6 +5,8 @@
     - Có khả năng **tự động khôi phục khi lỗi** (fault-tolerant).
     - Có thể được **lưu tạm (persist/cache)** trong bộ nhớ để tái sử dụng hiệu quả giữa các operator.
 
+![[Pasted image 20261220001558.png]]
+
 ## 2. Khởi tạo & Tạo RDD (Initialization & Creation)
 
 ### A. Khởi tạo SparkContext hoặc SparkSession

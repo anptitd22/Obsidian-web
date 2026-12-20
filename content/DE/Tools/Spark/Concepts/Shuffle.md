@@ -1,638 +1,252 @@
+### 0. Một câu để nhớ
 
-- **Mục đích:** Tái phân phối dữ liệu qua mạng (cluster network) sao cho **các record có cùng key nằm trên cùng một partition**.
-    
-- **Đặc tính:** Xuất hiện ở các **Wide Transformation** (`groupBy`, `join`, `distinct`, `repartition`). Tạo ra ranh giới giữa 2 Stage.
+> **Shuffle = chia lại dữ liệu theo key qua mạng, để mọi record cùng key về chung một partition.**  
+> Đây là thao tác **đắt nhất** trong Spark, và cũng là nơi **cắt job thành nhiều stage**.
 
-#### The Complete Shuffle Flow
+---
 
-```
-┌─────────────────────────────────────────────────────────────┐
-│ 1. STAGE 1 COMPLETES (Shuffle Write)                        │
-│    - Tasks process data and write shuffle files to disk     │
-│    - Executors report file locations to driver              │
-└─────────────────────────────────────────────────────────────┘
-                            ↓
-┌─────────────────────────────────────────────────────────────┐
-│ 2. DRIVER PLANS STAGE 2                                     │
-│    - Driver knows shuffle data locations                    │
-│    - Driver creates tasks for Stage 2                       │
-│    - Driver assigns partitions to tasks                     │
-└─────────────────────────────────────────────────────────────┘
-                            ↓
-┌─────────────────────────────────────────────────────────────┐
-│ 3. STAGE 2 STARTS (Shuffle Read)                            │
-│    - New tasks ask driver for shuffle data locations        │
-│    - Tasks fetch data from executors                        │
-│    - Tasks process the data                                 │
-└─────────────────────────────────────────────────────────────┘
-```
-
-Let me break down each step in detail.
-
-#### When Does Spark Know Partition and Task Counts?
-
-**Timeline of Planning and Execution**
-
-```
-TIME 0: You submit code
-  ↓
-TIME 1: Driver creates LOGICAL PLAN
-  - Knows operations: filter, groupBy, etc.
-  - Doesn't know partitions yet
-  ↓
-TIME 2: Driver creates PHYSICAL PLAN
-  ✓ NOW Spark knows partition counts for ALL stages
-  ✓ NOW Spark knows task counts for ALL stages
-  - Decides: Stage 1 = 100 partitions = 100 tasks
-  - Decides: Stage 2 = 200 partitions = 200 tasks
-  ↓
-TIME 3: Driver launches Stage 1 tasks
-  - Creates 100 task objects
-  - Sends tasks to executors
-  - Tasks start running
-  ↓
-TIME 4: Stage 1 tasks complete
-  - Tasks finish and write shuffle files
-  ↓
-TIME 5: Driver launches Stage 2 tasks
-  - Creates 200 task objects
-  - Sends tasks to executors
-  - Tasks start running
-```
-#### How Does Spark Decide Partition Counts?
-
-**For Stage 1 (before shuffle):**
-
-```
-# Reading from files
-df = spark.read.parquet("data.parquet")
-# Partitions = number of files (e.g., 100 files = 100 partitions)
-```
-
-**For Stage 2 (after shuffle):**
-
-```
-# Default configuration
-spark.sql.shuffle.partitions = 200  # Default value
-
-# This means ANY shuffle operation creates 200 partitions in the next stage
-df.groupBy("customer_id").sum("amount")  # Stage 2 will have 200 partitions
-
-# You can change it
-spark.conf.set("spark.sql.shuffle.partitions", 500)  # Now Stage 2 has 500 partitions
-```
-
-**Key Point:** The driver decides how many tasks will be in every stage **before any tasks run.** It does it during the physical planning phase.
-
-#### When Are Tasks Created?
-
-**Stage 1 tasks:** Created immediately when the job starts **(TIME 3)**
-
-**Stage 2 tasks:** Created **after Stage 1 completes (TIME 5)**
-
-- Driver doesn't create **Stage 2 tasks** until **Stage 1** has data output in the disk
-- **But driver already knows there how many tasks will be in stage 2** (**decided at TIME 2**)
-
-### Phase 1: Shuffle Write (End of Stage 1)
-
-#### What Happens
-
-**Stage 1** is running. You have multiple tasks processing partitions. When these tasks complete their work (all narrow transformations), they need to prepare data for the next stage.
-
-#### Step 1: Determine Output Partitions
-
-Before **Stage 1 tasks** even start, the driver has already decided: *"Stage 2 will have 200 partitions".*
-
-This number comes from `spark.sql.shuffle.partitions = 200`.
-
-**Why does Stage 1 need to know this?**
-
-> Because each **Stage 1 task** needs to organize its output into 200 separate buckets (**one for each Stage 2 partition**).
-
-#### Step 2: Decide Where Each Record Goes
-
-Now **Stage 1 tasks** are running. Let's say **Task 5** in **Stage 1** is processing its partition and encounters this record:
-
-```
-("customer_A", 10)
-```
-
-The task asks itself: "I have this `customer_A` record. **Stage 2** will have **200 partitions**. Which one of those **200 partitions** should this record go to?"
-
-**How it decides (Hash Partitioner):**
-
-```
-# The task runs this calculation:
-partition_number = hash("customer_A") % 200
-
-# Let's say the hash function returns 9342
-# 9342 % 200 = 42
-
-# Result: This record goes to partition 42 of Stage 2
-```
-
-**What is hash()?**
-
-A hash function converts any value (like " `customer_A` ") into a number. Same input always gives same output.
-
-**What is % (modulo)?**
-
-It gives the remainder after division. `9342 % 200 = 42` because *9342 ÷ 200 = 46 remainder 42.*
-
-**Why this matters?**
-
-Every time ANY task in **Stage 1** sees " `customer_A` ", it calculates the same hash and gets the same result (42). This ensures ALL `customer_A` records end up in **partition 42** of **Stage 2**.
-
-**Example with multiple records:**
-
-```
-Task 5 in Stage 1 processes these records:
-
-Record: ("customer_A", 10)
-  → hash("customer_A") % 200 = 42  → Goes to partition 42
-
-Record: ("customer_B", 20)
-  → hash("customer_B") % 200 = 105 → Goes to partition 105
-
-Record: ("customer_A", 15)
-  → hash("customer_A") % 200 = 42  → Goes to partition 42 (same as before!)
-
-Record: ("customer_C", 30)
-  → hash("customer_C") % 200 = 42  → Goes to partition 42 (happens to be same)
-```
-
-So **Task 5** now knows:
-
-- **Partition 42** should get: `customer_A` ($10), `customer_A` ($15), `customer_C` ($30)
-- **Partition 105** should get: `customer_B` ($20)
-
-#### Step 3: Write Shuffle Files to Disk
-
-**What is a shuffle file?**
-
-> *A **shuffle file** is a regular file on the **executor's local disk** that stores the output data from Stage 1, organized by which Stage 2 partition it belongs to.*
-
-Now **Task 5** writes files. It creates **one file per Stage 2 partition that has data**.
-
-**Example:**
-
-```
-Stage 1 has 3 tasks (Task 0, Task 1, Task 2)
-Stage 2 will have 2 partitions
-
-Task 0 in Stage 1 writes:
-  /tmp/spark/shuffle_0_0.data  → All records that go to Stage 2 partition 0
-  /tmp/spark/shuffle_0_1.data  → All records that go to Stage 2 partition 1
-
-Task 1 in Stage 1 writes:
-  /tmp/spark/shuffle_1_0.data  → All records that go to Stage 2 partition 0
-  /tmp/spark/shuffle_1_1.data  → All records that go to Stage 2 partition 1
-
-Task 2 in Stage 1 writes:
-  /tmp/spark/shuffle_2_0.data  → All records that go to Stage 2 partition 0
-  /tmp/spark/shuffle_2_1.data  → All records that go to Stage 2 partition 1
-
-Total: 6 files (3 tasks × 2 partitions)
-```
-
-**Why disk?** Because:
-
-1. **Stage 1 tasks might finish before Stage 2 tasks start** → Data needs to persist somewhere
-2. **Stage 1 and Stage 2 tasks might run on different executors** → Need a reliable storage location
-3. **Memory is limited** → Disk can hold much more data
-4. **Fault tolerance** → If Stage 2 fails, we can retry without recomputing Stage 1
-
-#### Step 4: Register Metadata with Driver
-
-**What is metadata?**
-
-**Metadata is information ABOUT the data**, it is not the data itself. It includes file locations, sizes, executor addresses — small descriptive information.
-
-After writing files, each executor reports to the driver:
-
-```
-Executor 3 → Driver: "Task 0 completed. Shuffle files at:
-  - Executor address: executor-3
-  - File path: /tmp/spark/shuffle_0_0.data (size: 1.2MB)
-  - File path: /tmp/spark/shuffle_0_1.data (size: 800KB)"
-```
-
-The driver stores this in **MapOutputTracker**, which is a lookup table.
-
-**What is MapOutputTracker?**
-
-A registry (like a phone book) maintained by the driver that tracks where every shuffle file is located across all executors.
-
-```
-MapOutputTracker contents:
-Shuffle ID 0:
-  Task 0 → Executor 3, files: [shuffle_0_0.data, shuffle_0_1.data]
-  Task 1 → Executor 5, files: [shuffle_1_0.data, shuffle_1_1.data]
-  Task 2 → Executor 7, files: [shuffle_2_0.data, shuffle_2_1.data]
-```
-
-**Important:** This metadata is tiny (just file paths and sizes), but the actual data is large and stays on executor disks.
+### 1. Hình dung bằng ví dụ đời thường
 
-### Phase 2: Driver Plans Stage 2
+Giả sử có **3 bưu cục** (executor), mỗi nơi giữ một đống thư lộn xộn gửi đi nhiều tỉnh. Mục tiêu là **gom thư theo tỉnh**.
 
-#### When Are Stage 2 Tasks Created?
+1. **Mỗi bưu cục tự phân loại** thư của mình vào các ngăn: ngăn Hà Nội, ngăn Huế, ngăn Sài Gòn... → _Shuffle Write_
+2. **Báo về tổng cục:** "Ngăn Hà Nội của tôi có 2kg thư" → _Driver / MapOutputTracker_
+3. **Xe của từng tỉnh** đi một vòng qua cả 3 bưu cục để lấy đúng ngăn của tỉnh mình → _Shuffle Read_
+4. Về tới tỉnh thì **gom lại và xử lý** → _Aggregate / Join_
 
-**Answer: After Stage 1 completes.**
+Những chỗ tốn kém: phân loại thì mất công (CPU, sort), cất vào kho cũng mất công (ghi đĩa), xe chạy qua lại tốn xăng (network), và **tỉnh nào cũng phải chờ cả 3 bưu cục phân loại xong** mới được đi lấy (hàng rào giữa 2 stage).
 
-**Here's the timeline:**
+---
 
-1. **Before job starts:** Driver already knows there will be a **Stage 2 with 200 partitions**
-2. **Stage 1 runs:** Tasks write shuffle files
-3. **Stage 1 tasks complete:** Executors report file locations to driver
-4. **Driver creates Stage 2 tasks:** Now that data is ready, driver creates 200 tasks (one per partition)
-5. **Stage 2 starts:** Tasks are sent to executors
+### 2. Khi nào có shuffle?
 
-#### How Does Driver Know How Many Tasks to Create?
+|Narrow transformation (không shuffle)|Wide transformation (có shuffle)|
+|---|---|
+|`select`, `filter`, `withColumn`, `map`|`groupBy().agg()`, `join` (trừ broadcast join)|
+|`union`, `coalesce` (khi giảm số partition)|`distinct`, `repartition`, `orderBy`|
+|Mỗi partition đầu ra chỉ cần **1** partition đầu vào|Mỗi partition đầu ra cần dữ liệu từ **nhiều** partition đầu vào|
 
-**Simple answer:** One task per partition.
+📌 Mỗi lần shuffle tạo ra **một ranh giới stage**:
 
 ```
-If Stage 2 has 200 partitions → Create 200 tasks
+[Stage 1: read → filter → partial agg] ══shuffle══▶ [Stage 2: final agg → write]
 ```
 
-#### How Does Driver Know Which Data Each Task Needs?
+📌 Cách nhận biết trong `df.explain()`: tìm dòng **`Exchange`**. Mỗi `Exchange` là một lần shuffle.
 
-The driver uses the **MapOutputTracker** metadata:
+---
 
-> **Task 42 in Stage 2 is responsible for partition 42**
+### 3. Vòng đời của một lần shuffle
 
-**What does "responsible for partition 42" mean?**
-
-**Task 42's job** is to fetch ALL the data that belongs to **partition 42 (from all Stage 1 tasks)** and process it.
-
 ```
-Driver logic:
-"Task 42 needs partition 42 data. Let me check which Stage 1 tasks wrote partition 42 files..."
-
-MapOutputTracker lookup:
-  - Task 0 wrote shuffle_0_42.data on Executor 3
-  - Task 1 wrote shuffle_1_42.data on Executor 5
-  - Task 2 wrote shuffle_2_42.data on Executor 7
-
-Driver tells Task 42:
-"Your input data is:
-  - shuffle_0_42.data from Executor 3
-  - shuffle_1_42.data from Executor 5
-  - shuffle_2_42.data from Executor 7"
+┌────────────────────── STAGE 1 (Map side) ──────────────────────┐
+│ ① Mỗi task đọc partition của mình và chạy các phép narrow      │
+│ ② Tính partition đích cho từng record: hash(key) mod N         │
+│ ③ Gộp sơ bộ (map-side combine) nếu là phép aggregate           │
+│ ④ Sort theo partition id, rồi ghi 1 file .data + 1 file .index │
+│ ⑤ Báo Driver: "output của tôi ở đâu, mỗi phần nặng bao nhiêu"  │
+└────────────────────────────────────────────────────────────────┘
+                 │   ⏸ Chờ TẤT CẢ task Stage 1 xong
+                 ▼
+┌──────────────────────────── DRIVER ────────────────────────────┐
+│ ⑥ (Nếu bật AQE) xem kích thước thật, gộp partition nhỏ,        │
+│    tách partition bị skew                                      │
+│ ⑦ Tạo task cho Stage 2: 1 task cho mỗi partition               │
+└────────────────────────────────────────────────────────────────┘
+                 ▼
+┌───────────────────── STAGE 2 (Reduce side) ────────────────────┐
+│ ⑧ Task hỏi Driver vị trí các block cần đọc                     │
+│ ⑨ Kéo block song song: local thì đọc đĩa, remote thì qua mạng  │
+│ ⑩ Deserialize, merge (và sort nếu cần), rồi tính kết quả       │
+└────────────────────────────────────────────────────────────────┘
 ```
-
-**This information is embedded in the task itself** when the driver creates it. The task carries this metadata as part of its definition.
-
-### Phase 3: Shuffle Read (Start of Stage 2)
 
-#### Step 1: Task Receives Assignment
+---
 
-When **Stage 2 Task 42** starts on an executor, it already knows:
+### 4. Chi tiết từng phần
 
-```
-I need to process partition 42.
-
-My input files are:
-  - shuffle_0_42.data on Executor 3
-  - shuffle_1_42.data on Executor 5
-  - shuffle_2_42.data on Executor 7
-```
+#### 4.1. Số partition và số task
 
-#### Step 2: Fetch Shuffle Blocks
+**Quy tắc:** `1 partition = 1 task`.
 
-**What is a shuffle block?**
+|Stage|Số partition được quyết định bởi|
+|---|---|
+|Stage đọc file|Kích thước dữ liệu và `spark.sql.files.maxPartitionBytes` (mặc định **128MB**), **không phải** số file|
+|Stage sau shuffle|`spark.sql.shuffle.partitions` (mặc định **200**)|
+|Khi bật AQE (mặc định từ Spark 3.2)|Có thể **thay đổi lúc chạy** dựa trên kích thước thật của dữ liệu shuffle|
 
-A **shuffle block** is a chunk of data from a **shuffle file**. It's the actual data that needs to be transferred and processed.
+**Thời điểm:**
 
-The task fetches data from executors:
-
-**Scenario A: Local Read (same executor)**
-
-```
-Task 42 runs on Executor 3
-shuffle_0_42.data is also on Executor 3
-→ Read directly from local disk (fast!)
-```
+- Kế hoạch về số partition có từ lúc lập **Physical Plan**.
+- Task của Stage 1 được tạo ngay khi job chạy.
+- Task của Stage 2 **chỉ được tạo khi Stage 1 xong**, vì phải có dữ liệu thì mới có việc để làm.
 
-**Scenario B: Remote Read (different executor)**
+#### 4.2. Phân chia record: Hash Partitioner
 
 ```
-Task 42 runs on Executor 3
-shuffle_1_42.data is on Executor 5
-→ Request file over network:
-  1. Task 42 sends HTTP/RPC request to Executor 5's BlockManager
-  2. Executor 5's BlockManager reads file from its local disk
-  3. Executor 5's serialize the data
-  4. Executor 5 streams data over network to Task 42
-  5. Task 42 receives data in memory buffers
+partition_đích = pmod( murmur3_hash(key), N )
 ```
-
-**What is BlockManager?**
-
-A component on each executor that **manages data storage and retrieval**. It serves shuffle files to other executors when requested.
-
-> **Parallelism:** Task 42 fetches from multiple executors simultaneously.
 
-#### Step 3: Merge and Process
+- Cùng key thì luôn ra **cùng partition**, ở bất kỳ task nào. Đây là đảm bảo cốt lõi của shuffle.
+- Nhiều key khác nhau có thể rơi vào cùng một partition, chuyện này bình thường.
+- `orderBy` thì dùng **Range Partitioner** thay vì hash: Spark lấy mẫu dữ liệu để chia theo khoảng giá trị, nhờ vậy kết quả có thứ tự giữa các partition.
 
-As data arrives, **Task 42**:
+#### 4.3. Map-side combine (gộp sơ bộ)
 
-1. **Deserializes** the data (converts bytes back to objects)
-2. **Merges** streams from different sources
-3. **Sorts** by key if needed (for operations like `sortByKey`)
-4. **Applies the transformation** (e.g., `sum`, `count`, `join`)
+Với `groupBy("k").sum("v")`, plan thực tế là:
 
-**What is deserialize?**
-
-When data is written to disk or sent over network, it's converted to bytes (serialized). Reading it back requires converting bytes to usable objects (deserialized).
-
-**Example for** `groupBy().sum()`:
-
 ```
-Task 42 receives:
-  From shuffle_0_42.data: (customer_A, 10), (customer_A, 15)
-  From shuffle_1_42.data: (customer_A, 30), (customer_C, 40)
-  From shuffle_2_42.data: (customer_A, 5)
-
-Task 42 aggregates:
-  customer_A: 10 + 15 + 30 + 5 = 60
-  customer_C: 40
-
-Output: [(customer_A, 60), (customer_C, 40)]
+HashAggregate (partial)  →  Exchange  →  HashAggregate (final)
+     [Stage 1]              [shuffle]        [Stage 2]
 ```
-
-### Complete Example: End-to-End
-
-Let's trace `df.groupBy("customer_id").sum("amount")` with real numbers.
 
-#### Initial Setup
-
 ```
-# Configuration
-# Configuration
-spark.sql.shuffle.partitions = 2  # Stage 2 will have 2 partitions
-
-# Input data (3 partitions in Stage 1)
-Partition 0: [(A, 10), (B, 20)]
-Partition 1: [(A, 30), (C, 40)]
-Partition 2: [(A, 5), (B, 15)]
+Task có: (A,10), (A,15), (B,5)
+→ partial: (A,25), (B,5)     ← shuffle 2 dòng thay vì 3
 ```
 
-#### Stage 1: Shuffle Write
+👉 Đây là lý do **`groupByKey` trên RDD bị coi là "tội đồ"**: nó không gộp trước, nên toàn bộ dữ liệu thô phải đi qua mạng.
 
-**Task 0 in Stage 1 (processes partition 0):**
+#### 4.4. Shuffle Write: file trên đĩa trông thế nào
 
-```
-For (A, 10):
-  hash("A") % 2 = 0  → This record goes to Stage 2 partition 0
-  → Write to shuffle_0_0.data
-
-For (B, 20):
-  hash("B") % 2 = 1  → This record goes to Stage 2 partition 1
-  → Write to shuffle_0_1.data
-
-Files created on Executor 3:
-  shuffle_0_0.data: (A, 10)
-  shuffle_0_1.data: (B, 20)
-
-Executor 3 → Driver: "Task 0 done, files on Executor 3"
-```
+Spark ngày nay dùng **Sort-based Shuffle** (Hash Shuffle cũ đã bị xóa từ Spark 2.0):
 
-**Task 1 in Stage 1 (processes partition 1):**
+1. Record vào **buffer trong RAM**, được sắp theo partition id.
+2. Khi RAM đầy thì **spill** ra đĩa thành các file tạm.
+3. Cuối task, các file tạm được merge thành **đúng 2 file**:
 
 ```
-For (A, 30):
-  hash("A") % 2 = 0  → This record goes to Stage 2 partition 0
-  → Write to shuffle_1_0.data
-
-For (C, 40):
-  hash("C") % 2 = 0  → This record goes to Stage 2 partition 0
-  → Write to shuffle_1_0.data
-
-Files created on Executor 5:
-  shuffle_1_0.data: (A, 30), (C, 40)
-  shuffle_1_1.data: (empty file, no data for partition 1)
-
-Executor 5 → Driver: "Task 1 done, files on Executor 5"
+shuffle_<shuffleId>_<mapId>.data
+  ┌──────────┬──────────┬──────────┬─────┬────────────┐
+  │ block P0 │ block P1 │ block P2 │ ... │ block P199 │
+  └──────────┴──────────┴──────────┴─────┴────────────┘
+shuffle_<shuffleId>_<mapId>.index
+  [offset P0, offset P1, offset P2, ..., offset P199]
 ```
-
-**Task 2 in Stage 1 (processes partition 2):**
 
-```
-For (A, 5):
-  hash("A") % 2 = 0  → This record goes to Stage 2 partition 0
-  → Write to shuffle_2_0.data
-
-For (B, 15):
-  hash("B") % 2 = 1  → This record goes to Stage 2 partition 1
-  → Write to shuffle_2_1.data
-
-Files created on Executor 7:
-  shuffle_2_0.data: (A, 5)
-  shuffle_2_1.data: (B, 15)
-
-Executor 7 → Driver: "Task 2 done, files on Executor 7"
-```
+- **Shuffle block** là phần dữ liệu của một partition đích nằm trong file `.data`.
+- Partition đích nào không có dữ liệu thì block đó có độ dài 0.
+- File nằm trên **đĩa local của executor** (`spark.local.dir`), không nằm trên HDFS hay S3.
 
-**Driver State After Stage 1**
+**Vì sao phải ghi đĩa?** Stage 2 chưa chạy ngay, RAM thì có hạn, và nhờ ghi đĩa nên khi Stage 2 lỗi chỉ cần đọc lại file mà **không phải chạy lại Stage 1**.
 
-```
-MapOutputTracker:
-  Stage 2 Partition 0 data is in:
-    - shuffle_0_0.data on Executor 3
-    - shuffle_1_0.data on Executor 5
-    - shuffle_2_0.data on Executor 7
-
-  Stage 2 Partition 1 data is in:
-    - shuffle_0_1.data on Executor 3
-    - shuffle_1_1.data on Executor 5
-    - shuffle_2_1.data on Executor 7
-```
+#### 4.5. Metadata và MapOutputTracker
 
-**Driver Creates Stage 2**
+- Mỗi map task xong sẽ gửi cho Driver một **MapStatus**: "tôi ở executor X, block P0 nặng 1.2MB, block P1 nặng 800KB..."
+- Driver lưu các MapStatus trong **MapOutputTracker**, giống một "danh bạ" chỉ chỗ nằm của dữ liệu.
+- Chỉ **metadata** (nhỏ) đi về Driver. **Dữ liệu thật** (lớn) vẫn nằm trên đĩa của executor.
+- Kích thước từng block chính là thông tin **AQE dựa vào** để gộp partition hoặc xử lý skew.
 
-```
-Create 2 tasks (one per partition):
-  Task 0 in Stage 2: Process partition 0
-  Task 1 in Stage 2: Process partition 1
-
-Task 0 assignment:
-  Fetch and process:
-    - shuffle_0_0.data from Executor 3
-    - shuffle_1_0.data from Executor 5
-    - shuffle_2_0.data from Executor 7
-
-Task 1 assignment:
-  Fetch and process:
-    - shuffle_0_1.data from Executor 3
-    - shuffle_1_1.data from Executor 5
-    - shuffle_2_1.data from Executor 7
-```
+#### 4.6. Shuffle Read: kéo dữ liệu về
 
-#### Stage 2: Shuffle Read
+Task phụ trách partition **P** làm 3 việc:
 
-**Task 0 in Stage 2 (assigned to Executor 3):**
+1. Hỏi MapOutputTracker: "block P nằm ở những executor nào?" Kết quả được lưu lại (cache) trên executor.
+2. Kéo block:
+    - **Local:** block nằm cùng executor, đọc thẳng từ đĩa.
+    - **Remote:** gửi yêu cầu tới **BlockManager** của executor kia (qua Netty). Bên đó tra file `.index` để tìm offset, đọc đúng đoạn cần rồi stream về.
+    - Kéo **song song** từ nhiều nơi. Lượng dữ liệu đang kéo cùng lúc bị giới hạn bởi `spark.reducer.maxSizeInFlight` (mặc định 48MB).
+3. Deserialize, merge, sort (nếu cần), rồi chạy phép tính cuối.
 
-```
-Fetches:
-  - shuffle_0_0.data from local disk: (A, 10)
-  - shuffle_1_0.data from Executor 5 over network: (A, 30), (C, 40)
-  - shuffle_2_0.data from Executor 7 over network: (A, 5)
-
-Aggregates:
-  A: 10 + 30 + 5 = 45
-  C: 40
-
-Output partition 0: [(A, 45), (C, 40)]
-```
+> **BlockManager:** "thủ kho" trên mỗi executor, quản lý shuffle block, dữ liệu cache và biến broadcast.  
+> **External Shuffle Service:** một tiến trình riêng trên mỗi node, chuyên phục vụ shuffle file. Nhờ nó, executor bị tắt (ví dụ do dynamic allocation) thì dữ liệu shuffle vẫn còn để đọc.
 
-**Task 1 in Stage 2 (assigned to Executor 5):**
+---
 
-```
-Fetches:
-  - shuffle_0_1.data from Executor 3 over network: (B, 20)
-  - shuffle_1_1.data from local disk: (empty)
-  - shuffle_2_1.data from Executor 7 over network: (B, 15)
-
-Aggregates:
-  B: 20 + 15 = 35
-
-Output partition 1: [(B, 35)]
-```
+### 5. Ví dụ chạy tay
 
-#### Final Result
+python
 
+```python
+spark.conf.set("spark.sql.shuffle.partitions", 2)
+df.groupBy("key").sum("amount")
 ```
-Partition 0: [(A, 45), (C, 40)]
-Partition 1: [(B, 35)]
-```
-
-### Mental Model Checkpoint
-
-1. **Driver plans everything upfront** (knows all partition counts before execution)
-2. **Stage 1 tasks** write **shuffle files** (one file per Stage 2 partition)
-3. **Executors tell driver: "** *My files are here* " (MapOutputTracker)
-4. **Driver creates Stage 2 tasks** with embedded instructions
-5. **Stage 2 tasks fetch their assigned files and process data**
 
-### Why Are Shuffles Expensive?
+**Dữ liệu ban đầu** (giả sử A→P0, B→P1, C→P0):
 
-Shuffle is expensive because it involves **three costly operations**: disk I/O, network I/O, and managing many files.
+|Partition đầu vào|Executor|Dữ liệu|
+|---|---|---|
+|0|E3|(A,10), (A,15), (B,20)|
+|1|E5|(A,30), (C,40)|
+|2|E7|(A,5), (B,15)|
 
-#### 1\. Disk I/O (Reading and Writing)
+**Stage 1: partial aggregate và shuffle write**
 
-Every record is written to disk, then read from disk:
+|Map task|Sau gộp sơ bộ|Block P0|Block P1|
+|---|---|---|---|
+|0 (E3)|(A,25), (B,20)|(A,25)|(B,20)|
+|1 (E5)|(A,30), (C,40)|(A,30), (C,40)|_(rỗng)_|
+|2 (E7)|(A,5), (B,15)|(A,5)|(B,15)|
 
-```
-Stage 1 (Shuffle Write):
-  - Process 1TB of data
-  - Write 1TB to disk  ← COST #1
-
-Stage 2 (Shuffle Read):
-  - Read 1TB from disk  ← COST #2
-
-Total: 2TB of disk I/O for 1TB of data
-```
+**Stage 2: shuffle read và final aggregate**
 
-**Disk I/O is slow:**
+|Reduce task|Chạy ở|Kéo về|Kết quả|
+|---|---|---|---|
+|P0|E3|(A,25) local · (A,30),(C,40) từ E5 · (A,5) từ E7|**A=60, C=40**|
+|P1|E5|(B,20) từ E3 · rỗng (local) · (B,15) từ E7|**B=35**|
 
-- SSD: ~500 MB/s
-- HDD: ~100 MB/s
-- Memory: ~10,000 MB/s (100x faster than disk!)
+✅ Mọi giá trị của A đều về P0, mọi giá trị của B đều về P1. Đó chính là mục đích của shuffle.
 
-#### 2\. Network I/O (Data Transfer)
+---
 
-**Data must be transferred across the network:**
+### 6. Vì sao shuffle đắt?
 
-```
-Example:
-Stage 1: 100 tasks running on 10 executors
-Stage 2: 200 tasks running on 10 executors
-
-Task 42 in Stage 2 needs data from ALL 100 Stage 1 tasks
-→ Must fetch from 10 different executors over the network
-```
-
-**Network transfer is expensive:**
-
-```
-Shuffling 1TB of data:
-  - 1Gbps network = 125 MB/s
-  - Time: 1TB ÷ 125 MB/s = ~2.3 hours
-  - 10Gbps network = ~14 minutes (still slow!)
-```
+|#|Chi phí|Giải thích|
+|---|---|---|
+|1|**Disk I/O**|Ghi đĩa ở Stage 1, đọc lại ở Stage 2, cộng thêm spill khi thiếu RAM|
+|2|**Network I/O**|Phần lớn dữ liệu phải đi qua mạng. 1TB qua mạng 10Gbps mất khoảng 14 phút nếu chỉ có một đường truyền|
+|3|**CPU**|Hash, sort, nén, serialize và deserialize|
+|4|**Nhiều block nhỏ**|Có M × R block (M = số map task, R = số reduce partition). Ví dụ 10k × 2k = 20 triệu lượt đọc nhỏ lẻ|
+|5|**Hàng rào giữa stage**|Một task chậm (straggler) ở Stage 1 sẽ làm cả Stage 2 phải chờ|
+|6|**GC**|Hàng triệu object khiến JVM dừng để dọn rác, task trông như bị "treo"|
+|7|**Data skew**|Một key quá lớn dồn vào một partition, cả job phải chờ đúng task đó|
 
-#### 3\. File Management (Many Small Files)
+---
 
-**The file explosion problem:**
+### 7. Cách giảm hoặc tránh shuffle
 
-```
-Formula:
-Number of shuffle files = (Stage 1 tasks) × (Stage 2 partitions)
+|Cách|Khi nào dùng|
+|---|---|
+|**Broadcast join** (`broadcast(df_nho)`)|Bảng nhỏ (mặc định dưới 10MB, xem `autoBroadcastJoinThreshold`): gửi bản sao bảng nhỏ đến mọi executor, bảng lớn **không phải shuffle**|
+|**Filter và select sớm**|Bớt số dòng và số cột trước khi tới `Exchange`|
+|**Dùng `agg` / `reduceByKey`** thay vì `groupByKey`|Tận dụng map-side combine|
+|**Bật AQE**|Tự gộp partition nhỏ, tự tách partition skew, tự đổi sang broadcast join khi phát hiện bảng nhỏ|
+|**Chỉnh `shuffle.partitions`**|Nhắm mỗi partition khoảng **100–200MB**. Dữ liệu nhỏ mà để 200 partition thì sinh ra quá nhiều task vụn|
+|**Bucketing**|Join hoặc groupBy lặp đi lặp lại trên cùng một key: chia bucket sẵn khi ghi bảng để bỏ shuffle về sau|
+|**Salting**|Key bị skew nặng: thêm hậu tố ngẫu nhiên để chia key lớn ra nhiều partition|
+|`coalesce(n)` thay vì `repartition(n)`|Khi chỉ cần **giảm** số partition (ví dụ trước khi ghi file), vì `coalesce` không shuffle|
 
-Example:
-  1,000 tasks × 200 partitions = 200,000 files
+---
 
-Real production example:
-  10,000 tasks × 2,000 partitions = 20,000,000 files!
-```
+### 8. Câu hỏi phỏng vấn hay gặp
 
-**Why many files are expensive:**
+**Q: Shuffle là gì và vì sao tốn kém?**  
+A: Là việc chia lại dữ liệu theo key qua mạng. Nó tốn kém vì kéo theo disk I/O, network, serialize, phải chờ hàng rào giữa các stage, và dễ bị skew.
 
-```
-Creating/opening/closing 200,000 files takes time:
-  - Operating system must manage file handles
-  - File metadata operations (inodes, directory entries)
-  - Each file operation has overhead (~1ms per file)
-  - 200,000 files × 1ms = 200 seconds just for file operations!
-```
+**Q: Một map task tạo bao nhiêu file shuffle?**  
+A: Với sort-based shuffle là 2 file (`.data` và `.index`). Hash shuffle cũ tạo M × R file, nhưng đã bị bỏ.
 
-> That's why using `coalesce` in Spark is a good idea which can optimize the whole job.
+**Q: Driver có giữ dữ liệu shuffle không?**  
+A: Không. Driver chỉ giữ metadata trong MapOutputTracker, dữ liệu thật nằm trên đĩa của executor.
 
-#### Additional costs include:
+**Q: `repartition` khác `coalesce` thế nào?**  
+A: `repartition` luôn shuffle, có thể tăng hoặc giảm số partition, và dữ liệu được chia đều. `coalesce` không shuffle, chỉ giảm được, và có thể bị lệch.
 
-- Serialization/deserialization operations (CPU cost)
-- Stage Synchronization Overhead (**Driver must wait for all Stage 1 tasks to complete before starting Stage 2**)
-- **Memory spills to disk** (when shuffle data doesn't fit in memory)
-- Garbage Collection (GC) Pressure
+**Q: Vì sao `groupByKey` chậm hơn `reduceByKey`?**  
+A: Vì `groupByKey` không gộp sơ bộ ở phía map, nên toàn bộ dữ liệu thô phải đi qua mạng.
 
-**What is garbage collection?**
+**Q: Nếu executor chứa shuffle file bị chết thì sao?**  
+A: Task của Stage 2 báo lỗi `FetchFailedException`, và Spark chạy lại **chỉ những map task** có output bị mất. External Shuffle Service giúp giảm rủi ro này.
 
-The JVM (Java Virtual Machine) automatically cleans up unused objects in memory. This process temporarily pauses execution.
+**Q: Làm sao biết job có bao nhiêu lần shuffle?**  
+A: Đếm số node `Exchange` trong `explain()`, hoặc xem số stage và các cột Shuffle Read/Write trong Spark UI.
 
-```
-During shuffle:
-  - Creating millions of objects (records, buffers, file handles)
-  - More objects = more garbage collection
-  - GC pauses = tasks stop working
-
-Heavy shuffle can cause:
-  - Frequent GC pauses (1-10 seconds each)
-  - Tasks appear "stuck" during GC
-```
+---
 
-#### Visual Cost Comparison
+#### 🧠 Tóm tắt 5 dòng
 
-```
-Without Shuffle (Narrow Transformations):
-┌──────────┐
-│ Read     │  1x disk read
-│ Process  │  Pure CPU (fast)
-│ Write    │  1x disk write (if needed)
-└──────────┘
-Total: Minimal overhead
-
-With Shuffle (Wide Transformations):
-┌──────────┐
-│ Read     │  1x disk read
-│ Process  │  CPU work
-│ Write    │  1x disk write (shuffle files)     ← Extra cost
-│ Report   │  Metadata to driver                ← Extra cost
-│ NewTasks │  New Tasks creation and share      ← Extra cost
-│ Fetch    │  Network transfer                  ← Extra cost
-│ Read     │  1x disk read (shuffle files)      ← Extra cost
-│ Merge    │  CPU + potential memory spills     ← Extra cost
-│ Process  │  Final computation
-└──────────┘
-Total: 5-10x more expensive!
-```
+1. **Wide transformation** gây ra shuffle, và shuffle **cắt job thành stage**.
+2. **Map side:** `hash(key) mod N`, gộp sơ bộ, rồi ghi **1 file `.data` + 1 file `.index`** trên đĩa local.
+3. **Driver** chỉ giữ **metadata** (MapOutputTracker).
+4. **Reduce side:** kéo block của mình từ **mọi** executor, merge rồi tính.
+5. Cách tối ưu: **tránh shuffle** (broadcast, filter sớm), **làm shuffle nhẹ đi** (gộp sơ bộ, AQE, chỉnh số partition), và **xử lý skew**.

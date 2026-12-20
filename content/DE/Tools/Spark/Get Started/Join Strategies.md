@@ -1,190 +1,183 @@
+### 1. Tổng quan
 
-| **Chiến lược Join**                   | **Điều kiện kích hoạt**                                 | **Shuffle mạng?** | **Độ phức tạp / Chi phí chính**                   | **Rủi ro chính**                                           |
-| ------------------------------------- | ------------------------------------------------------- | ----------------- | ------------------------------------------------- | ---------------------------------------------------------- |
-| **Broadcast Hash Join (BHJ)**         | Equi-join (`=`), 1 bảng $\le$ 10MB (hoặc có hint)       | **Không**         | Rất nhanh ($O(M + N)$), tốn bộ nhớ lưu Hash Table | OOM Driver (khi collect) hoặc OOM Executor (khi broadcast) |
-| **Shuffle Hash Join (SHJ)**           | Equi-join (`=`), bảng trung bình/lớn, partition vừa RAM | **Có**            | Shuffle I/O mạng + CPU build Hash Table           | OOM Executor nếu kích thước partition sau shuffle vượt RAM |
-| **Shuffle Sort Merge Join (SMJ)**     | Equi-join (`=`), cả 2 bảng đều rất lớn (Default)        | **Có**            | Shuffle I/O mạng + CPU Sort 2 bên                 | Chậm do Shuffle & Sort; dễ gặp nghẽn do Data Skew          |
-| **Broadcast Nested Loop Join (BNLJ)** | Non-equi join (`<`, `>`, `BETWEEN`, `crossJoin`)        | **Không**         | Cực kỳ tốn CPU ($O(M \times N)$)                  | Job bị treo/chạy vô tận; OOM khi broadcast                 |
+Khi join hai DataFrame, Spark phải đưa các bản ghi có cùng key về **cùng một executor**. Có hai cách làm việc này:
 
-![Post cover image](https://freedium-mirror.cfd/img/medium/700/1*PVrmLteqaYP2tLHAAxxyMQ.png)
-### What is a Broadcast Hash Join?
+- **Broadcast**: gửi nguyên bảng nhỏ đến mọi executor.
+- **Shuffle**: phân phối lại cả hai bảng theo key qua network.
 
-In Apache Spark, a **Broadcast Hash Join (BHJ)** is a highly optimized join strategy used when one of the tables being joined is significantly smaller than the other. Instead of shuffling data from both tables across the network to match keys (which is extremely expensive), Spark "broadcasts" the entire smaller table to every worker node (executor) in the cluster.
+Spark có **5 chiến lược join**:
 
-By having a full copy of the small table locally on every node, Spark can join it against the partitions of the larger table directly, completely eliminating the need for a network shuffle.
+|#|Chiến lược|Shuffle?|Điều kiện join|Dùng khi|
+|---|---|---|---|---|
+|1|Broadcast Hash Join (BHJ)|Không|Equi-join (`=`)|Có một bảng nhỏ|
+|2|Shuffle Hash Join (SHJ)|Có|Equi-join|Một bảng vừa, một bảng lớn|
+|3|Sort Merge Join (SMJ)|Có, kèm sort|Equi-join, key sort được|Hai bảng đều lớn (**mặc định**)|
+|4|Cartesian Product Join|Có|Không có key, chỉ inner join|Cross join|
+|5|Broadcast Nested Loop Join (BNLJ)|Không|Bất kỳ, kể cả non-equi|Phương án cuối cùng|
 
-### How it Works (The Execution Flow)
+---
 
-The execution of a Broadcast Hash Join happens in three distinct phases:
+### 2. Broadcast Hash Join (BHJ)
 
-![None](https://freedium-mirror.cfd/img/medium/4000/1*0l5Ofjx1RxKSA_-t_3px2Q.png)
+**Cơ chế:**
 
-**1\. The Collection Phase (Driver)**
+1. Driver thu thập bảng nhỏ rồi broadcast đến tất cả executor.
+2. Mỗi executor dựng một hash table từ bảng nhỏ.
+3. Từng partition của bảng lớn tra cứu (probe) vào hash table đó.
 
-- Spark's Catalyst Optimizer identifies that one table is small enough to be broadcasted (based on statistics and configuration).
-- The Spark Driver collects all the data from the smaller table into its own memory.
+**Đặc điểm:**
 
-**2\. The Build & Broadcast Phase**
+- ✅ Nhanh nhất vì không shuffle bảng lớn.
+- Ngưỡng tự động: `spark.sql.autoBroadcastJoinThreshold` mặc định **10MB**. Đặt `-1` để tắt.
+- Giới hạn cứng: bảng broadcast tối đa khoảng **8GB**.
+- ❌ Không hỗ trợ **FULL OUTER JOIN**.
+- Ràng buộc phía được broadcast:
+    - LEFT OUTER / LEFT SEMI / LEFT ANTI thì chỉ broadcast được bảng **phải**.
+    - RIGHT OUTER thì chỉ broadcast được bảng **trái**.
+- ⚠️ Rủi ro: bảng broadcast quá lớn sẽ gây OOM ở driver hoặc executor, hoặc lỗi timeout (`spark.sql.broadcastTimeout`, mặc định 300s).
 
-- The Driver builds a hash table in memory using the join key from the small table.
-- It then broadcasts this serialized hash table to all the Executors in the cluster. Spark uses a highly efficient, BitTorrent-like peer-to-peer protocol to distribute this data quickly, preventing the Driver from becoming a network bottleneck.
+```python
+from pyspark.sql.functions import broadcast
+df_large.join(broadcast(df_small), "id")
+```
 
-**3\. The Probe Phase (Executors)**
+```sql
+SELECT /*+ BROADCAST(s) */ * FROM large l JOIN small s ON l.id = s.id
+```
 
-- Each Executor holds a read-only copy of the small table's hash table in its memory.
-- The Executors then read their assigned partitions of the **large table** row by row.
-- For each row of the large table, the Executor computes the hash of the join key and "probes" the local hash table. If there is a match, the joined row is immediately outputted.
+---
 
-### Key Configurations and Triggers
+### 3. Shuffle Hash Join (SHJ)
 
-Catalyst will automatically choose a Broadcast Hash Join if the size of the smaller table is below a specific threshold.
+**Cơ chế:**
 
-- `spark.sql.autoBroadcastJoinThreshold`: This is the configuration property that dictates the maximum size of a table that will be auto-broadcasted.
-- **Default Value**: It is traditionally set to **10 MB**.
-- **Manual Override**: You can force Catalyst to attempt a broadcast join using SQL hints, like `/*+ BROADCAST(small_table) */`, even if the table size is slightly above the threshold or statistics are missing.
+1. Shuffle cả hai bảng theo join key để cùng key nằm cùng partition.
+2. Trong mỗi partition, dựng hash table từ phía nhỏ hơn.
+3. Phía còn lại probe vào hash table.
 
-### Advantages vs. Risks
+**Đặc điểm:**
 
-**The Good:**
+- Không cần sort nên nhanh hơn SMJ khi một bên đủ nhỏ để hash table **vừa bộ nhớ** của từng partition.
+- Mặc định Spark ưu tiên SMJ (`spark.sql.join.preferSortMergeJoin = true`). Muốn dùng SHJ thì dùng hint hoặc đặt config này thành `false`.
+- Khi tự động chọn, Spark yêu cầu phía build:
+    - đủ nhỏ để dựng hash map cục bộ (nhỏ hơn threshold × số shuffle partitions);
+    - nhỏ hơn phía kia ít nhất khoảng **3 lần**.
+- ⚠️ Rủi ro: nếu dữ liệu bị skew thì một partition có thể quá lớn và gây OOM.
+- Từ Spark 3.1, SHJ hỗ trợ cả FULL OUTER JOIN.
 
-- **Zero Shuffle:** This is the fastest join strategy in Spark because it completely bypasses the shuffle phase, saving massive amounts of network I/O, disk I/O, and serialization overhead.
-- **Handles Data Skew:** Because the large table isn't shuffled by key, data skew in the large table doesn't cause out-of-memory (OOM) errors or straggler tasks.
+```sql
+SELECT /*+ SHUFFLE_HASH(s) */ * FROM a JOIN s ON a.id = s.id
+```
 
-**The Risks (Why we don't broadcast everything):**
+---
 
-- **Driver OOM:** If the "small" table is actually quite large (e.g., you forced it with a hint), collecting it to the Driver can cause a `java.lang.OutOfMemoryError` on the Driver node, killing the entire application.
-- **Executor OOM:** The broadcasted hash table must fit entirely into the Execution Memory of every Executor. If it doesn't, the Executors will crash.
+### 4. Sort Merge Join (SMJ) Mặc định
 
-### What is a Shuffle Sort Merge Join?
+**Cơ chế:**
 
-![None](https://freedium-mirror.cfd/img/medium/4000/1*SXLitXSMJF-YDaLMp0KVbQ.png)
+1. **Shuffle**: phân phối lại cả hai bảng theo join key.
+2. **Sort**: sắp xếp mỗi partition theo key.
+3. **Merge**: duyệt song song hai phía đã sort, giống bước merge trong merge sort.
 
-In Apache Spark, a **Shuffle Sort Merge Join (SMJ)** is the heavy-duty, default join strategy used when you are joining two massive tables together. Unlike a Broadcast Hash Join, which avoids network movement by copying a small table everywhere, SMJ assumes both tables are too large to fit entirely into an executor's memory.
+**Đặc điểm:**
 
-To perform this join, Spark must reorganize the data across the cluster, sort it locally on the nodes, and then merge the matching records.
+- ✅ Ổn định, scale tốt với hai bảng lớn. Có thể **spill xuống disk** nên ít bị OOM.
+- ✅ Hỗ trợ mọi kiểu equi-join.
+- ❌ Tốn chi phí cho cả shuffle lẫn sort.
+- Yêu cầu join key phải **sort được**.
+- Nếu hai bảng đã được **bucketed** theo cùng key và cùng số bucket, Spark bỏ qua được bước shuffle (và cả sort, nếu đã sort sẵn).
 
-### How it Works (The Execution Flow)
+```sql
+SELECT /*+ MERGE(a, b) */ * FROM a JOIN b ON a.id = b.id
+-- tên khác của hint: SHUFFLE_MERGE, MERGEJOIN
+```
 
-The execution of a Shuffle Sort Merge Join happens in three distinct, resource-intensive phases:
+---
 
-**1\. The Shuffle Phase (Network Exchange)**
+### 5. Cartesian Product Join (Shuffle-and-Replicate Nested Loop Join)
 
-- Spark reads both tables and computes a hash of the join keys.
-- It then physically moves (shuffles) the data across the cluster's network so that rows with the *same* hash (and therefore the same join key) from *both* tables end up perfectly co-located on the exact same partition of the same Executor.
-- This is the most expensive part of the operation, requiring heavy network I/O and disk I/O as data is written and read from shuffle files.
+**Cơ chế:** mỗi bản ghi bên trái được ghép với mọi bản ghi bên phải.
 
-**2\. The Sort Phase**
+**Đặc điểm:**
 
-- Once the shuffled data arrives at its destination partition, the Executor sorts the data from both tables independently based on the join key.
-- This sorting happens locally at the partition level.
+- Dùng khi **không có join key** (cross join), và chỉ áp dụng cho **inner join**.
+- Số dòng kết quả bằng N × M, nên rất tốn kém.
+- Config `spark.sql.crossJoin.enabled` mặc định là `true` từ Spark 3.0.
 
-**3\. The Merge Phase**
+```sql
+SELECT /*+ SHUFFLE_REPLICATE_NL(b) */ * FROM a JOIN b
+```
 
-- With both sides of the data now residing on the same node and perfectly sorted, the Executor begins the merge.
-- It uses an efficient "two-pointer" algorithm, streaming the sorted data row by row. Since the keys are in order, the pointer simply marches down both lists, stopping to output a joined row whenever the keys from both tables match.
+---
 
-### Advantages vs. Costs
+### 6. Broadcast Nested Loop Join (BNLJ)
 
-**The Good (Why Spark uses it for large tables):**
+**Cơ chế:** broadcast một bảng, sau đó với mỗi bản ghi của bảng kia thì duyệt qua toàn bộ bảng broadcast.
 
-- **Massive Scalability:** It can join datasets of virtually any size.
-- **Low Memory Footprint:** Because the data is sorted, the Merge phase only needs to keep a tiny amount of data in memory at a time. It doesn't need to build massive, memory-hogging hash tables, which effectively prevents Executor Out-Of-Memory (OOM) errors during the actual join computation.
+**Đặc điểm:**
 
-**The Costs:**
+- Hỗ trợ **mọi loại join và mọi điều kiện**, kể cả non-equi như `>`, `<`, `BETWEEN`, `LIKE`.
+- ❌ **Chậm nhất**. Spark chỉ dùng khi không còn chiến lược nào khác phù hợp.
+- Thường gặp với các truy vấn kiểu `a.ts BETWEEN b.start AND b.end`.
 
-- **High Latency:** Moving massive amounts of data across the network during the shuffle is inherently slow.
-- **CPU Intensive:** Sorting millions or billions of rows requires significant CPU cycles.
+---
 
-### Key Configurations
+### 7. Thứ tự Spark chọn chiến lược
 
-- `spark.sql.join.preferSortMergeJoin`: By default, this is set to `true`. Catalyst will favor this robust strategy for large tables unless one table is small enough to trigger a Broadcast Hash Join.
-- **Note on Modern Spark (3.x+):** If you have Adaptive Query Execution (AQE) enabled, Spark might dynamically downgrade a planned Sort Merge Join into a Broadcast Hash Join or a Shuffle Hash Join at runtime if it realizes the data sizes are smaller than initially expected after the shuffle phase.
+**Với equi-join (có điều kiện `=`):**
 
-### 1\. Shuffle Hash Join (SHJ)
+```
+1. Hint của user (ưu tiên): BROADCAST > MERGE > SHUFFLE_HASH > SHUFFLE_REPLICATE_NL
+2. Không có hint:
+   ├─ Một bảng < autoBroadcastJoinThreshold   → BHJ
+   ├─ preferSortMergeJoin=false + đủ điều kiện → SHJ
+   ├─ Join key sort được                       → SMJ
+   ├─ Inner join                               → Cartesian
+   └─ Còn lại                                  → BNLJ
+```
 
-![None](https://freedium-mirror.cfd/img/medium/4000/1*y70qKzryDpZzgHW9CZCTug.png)
+**Với non-equi join:**
 
-While SMJ is the default for large tables, **Shuffle Hash Join** is a powerful alternative for medium-to-large tables.
+```
+├─ Có bảng broadcast được → BNLJ
+├─ Inner join             → Cartesian
+└─ Còn lại                → BNLJ (dù có thể bị OOM)
+```
 
-**When it's used:** It is ideal when one table is too large to broadcast, but its individual *partitions* are small enough to fit into executor memory after a shuffle.
+> 💡 Hint chỉ là **gợi ý**. Nếu chiến lược trong hint không hỗ trợ kiểu join đang dùng (ví dụ BROADCAST với FULL OUTER JOIN), Spark sẽ bỏ qua hint.
 
-**How it works:**
+---
 
-- Spark shuffles both tables using the join key (just like in SMJ).
-- Instead of sorting the data, Spark takes the smaller partition on the executor and builds an in-memory hash table out of it.
-- It then streams the larger partition, probing the hash table to find matches.
+### 8. Adaptive Query Execution (AQE), từ Spark 3.0
 
-> **Why interviewers ask about it:** Sorting (used in SMJ) is highly CPU-intensive. Building a hash table is faster. In modern Spark (with Adaptive Query Execution), Spark will dynamically switch from an SMJ to an SHJ at runtime if it detects that the post-shuffle partitions are small enough to fit in memory, saving precious CPU cycles.
+AQE (`spark.sql.adaptive.enabled`, mặc định bật từ 3.2) **tối ưu lại plan lúc runtime** dựa trên thống kê thật sau mỗi bước shuffle:
 
-![None](https://freedium-mirror.cfd/img/medium/4000/1*liTIAwPDHrlyzxkI29hcLw.png)
+1. **Chuyển SMJ thành BHJ**: nếu sau khi filter, một bên thực tế nhỏ hơn `spark.sql.adaptive.autoBroadcastJoinThreshold`, Spark đổi sang broadcast.
+2. **Chuyển SMJ thành SHJ**: khi mọi partition đều nhỏ hơn `spark.sql.adaptive.maxShuffledHashJoinLocalMapThreshold` (Spark 3.2+).
+3. **Xử lý Skew Join** (`spark.sql.adaptive.skewJoin.enabled`): tự tách các partition bị lệch thành nhiều phần nhỏ. Một partition bị coi là skew khi:
+    - lớn hơn `skewedPartitionFactor` (mặc định 5) × median, **và**
+    - lớn hơn `skewedPartitionThresholdInBytes` (mặc định 256MB).
+4. **Coalesce partitions**: gộp các partition nhỏ sau shuffle.
 
-### What is a Broadcast Nested Loop Join (BNLJ)?
+---
 
-In Apache Spark, a **Broadcast Nested Loop Join (BNLJ)** is the brute-force, fallback join strategy. While a Broadcast Hash Join (BHJ) builds a fast, in-memory hash table for instant lookups, BNLJ simply broadcasts the raw data of the smaller table to all executors and uses a massive "nested loop" to compare every single row of the large table against every single row of the small table.
+### 9. Mẹo thực tế
 
-It is notoriously slow and CPU-intensive ***O(M X N)*** time complexity, but it is necessary because it is the only join strategy capable of handling complex, non-standard join conditions where hashing or sorting is mathematically impossible.
+- **Kiểm tra plan**: dùng `df.explain()` hoặc `df.explain("formatted")` và tìm `BroadcastHashJoin`, `SortMergeJoin`, `ShuffledHashJoin`, `BroadcastNestedLoopJoin`, `CartesianProduct`.
+- **Cập nhật thống kê** để Spark ước lượng kích thước đúng: `ANALYZE TABLE t COMPUTE STATISTICS`.
+- **Filter và select cột sớm**, trước khi join, để bảng nhỏ đi và dễ được broadcast.
+- **Xử lý skew thủ công** nếu chưa dùng AQE: **salting**, tức thêm hậu tố ngẫu nhiên vào key bị lệch.
+- **Bucketing** các bảng thường xuyên join theo cùng key để tránh shuffle lặp lại.
+- **Tránh non-equi join** trên bảng lớn nếu có thể, ví dụ chuyển join theo khoảng thời gian thành equi-join theo "bucket thời gian" rồi mới filter.
+- **Tăng ngưỡng broadcast cẩn thận**, chẳng hạn `spark.conf.set("spark.sql.autoBroadcastJoinThreshold", 100*1024*1024)`, và luôn để ý bộ nhớ của driver.
 
-### How it Works (The Execution Flow)
+---
 
-The execution of a BNLJ happens in two primary phases:
+### 10. Tóm tắt nhanh
 
-![None](https://freedium-mirror.cfd/img/medium/4000/1*NwSPaxjFXQBhesfyAEJ_SQ.png)
-
-**1\. The Collection & Broadcast Phase (Driver)**
-
-- Similar to BHJ, Spark's Catalyst Optimizer identifies one table to be broadcasted (usually the smaller one).
-- The Spark Driver collects the data from this table into its memory. However, unlike a BHJ, the Driver **does not** build a hash table. It just holds the raw array of rows.
-- It broadcasts this raw array to all Executor nodes in the cluster.
-
-**2\. The Nested Loop Phase (Executors)**
-
-- Each Executor now holds a full, read-only copy of the small table in its memory.
-- The Executor begins iterating through its assigned partition of the **large table** row by row (the Outer Loop).
-- For *every single row* of the large table, the Executor must iterate through *every single row* of the broadcasted small table (the Inner Loop) and evaluate the custom join condition to see if it returns `true`.
-
-### When Spark Uses It (The Triggers)
-
-Spark avoids BNLJ whenever possible. Catalyst will only force a BNLJ when you are performing a **Non-Equi Join**.
-
-If your join condition does not use a strict equality operator (==), Spark cannot compute a hash or sort the keys. Examples include:
-
-- **Range Joins:** `tableA.ip_address BETWEEN tableB.start_ip AND tableB.end_ip`
-- **Inequality Joins:** `tableA.date < tableB.expiration_date`
-- **Cartesian Products:** `df1.crossJoin(df2)`
-
-### Advantages vs. Costs
-
-**The Good:**
-
-- **Ultimate Flexibility:** It is the "join of last resort." If you have a highly complex, multi-conditional, or purely comparative join logic, BNLJ guarantees that Spark can actually compute the answer.
-- **No Network Shuffle:** Like BHJ, it completely avoids shuffling the massive table across the cluster network.
-
-**The Costs (The Risks):**
-
-- **Massive CPU Overhead:** If your large table has 1 billion rows, and your broadcasted small table has 10,000 rows, a BNLJ requires **10 trillion** individual row comparisons on your CPUs. This can cause jobs to hang for hours.
-- **OOM Vulnerability:** Just like BHJ, if the table chosen for broadcasting is too large, it will trigger an `OutOfMemoryError` on the Driver during the collection phase, or on the Executors during the broadcast phase.
-
-### 2\. AQE Skew Join Optimization
-
-"Data Skew" is practically a guaranteed topic in any Spark interview. Skew happens when your join key is unevenly distributed (e.g., joining on `country_code` where 90% of your users are from the US). In a standard Shuffle Sort Merge Join, one executor gets stuck processing the massive "US" partition, causing a "straggler task" or an Out-Of-Memory error.
-
-**The Modern Solution:** Adaptive Query Execution (AQE) handles this automatically at runtime.
-
-**How it works:**
-
-1. Spark pauses after the shuffle phase and looks at the partition sizes.
-2. If it detects a heavily skewed partition, AQE splits that massive partition into several smaller sub-partitions.
-3. To ensure no data is lost during the join, Spark duplicates the corresponding join keys from the *other* table so they can be joined against all the new sub-partitions.
-
-> **Why interviewers ask about it:** In the past (Spark 2.x), handling skew required manual, painful workarounds like "salting" (adding random numbers to keys). Knowing that AQE handles this natively shows you are up-to-date with current Spark architecture.
-
-![None](https://freedium-mirror.cfd/img/medium/4000/1*fzfZFH_1SsuQ1YzOc8Yauw.png)
-
-### The Decision Hierarchy (How Catalyst Thinks)
-
-When Spark encounters a standard equi-join (e.g., `ON tableA.id = tableB.id`), the Catalyst Optimizer evaluates the strategies in this exact order:
-
-1. **Can I Broadcast it?** Catalyst checks if the estimated size of either table is under 10 MB. If yes, it plans a **Broadcast Hash Join**.
-2. **Can I Hash it locally?** If neither table is small enough to broadcast, but one table's partitions will fit in memory, it *might* plan a **Shuffle Hash Join** (highly dependent on AQE and configurations).
-3. **I must Sort and Merge.** If both tables are massive, Catalyst defaults to its most robust, scalable strategy: the **Shuffle Sort-Merge Join**.
-4. **Wait, let me check again (AQE).** During execution, AQE pauses after the data is shuffled across the network. If the actual data size is much smaller than Catalyst originally guessed, AQE interrupts the plan and dynamically switches to a BHJ or SHJ to speed things up.
+- **Bảng nhỏ + bảng lớn** → BHJ (nhanh nhất)
+- **Bảng vừa + bảng lớn** → SHJ
+- **Hai bảng lớn** → SMJ (mặc định, ổn định)
+- **Không có key** → Cartesian
+- **Điều kiện non-equi** → BNLJ (chậm nhất)
+- **Bật AQE** để Spark tự chọn lại chiến lược và tự xử lý skew lúc runtime.

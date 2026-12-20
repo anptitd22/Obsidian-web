@@ -9,8 +9,10 @@
 
 - **Vấn đề:** Trong một câu truy vấn có nhiều phép `JOIN`, thứ tự thực hiện ảnh hưởng trực tiếp tới hiệu năng. Nếu phép join tạo ra tập kết quả trung gian khổng lồ bị chạy quá sớm, toàn bộ các bước xử lý phía sau đều phải gánh lượng dữ liệu này, làm tăng thời gian chạy và tiêu tốn tài nguyên mạng/RAM.
     
-- **Giải pháp:** CBO tính toán chi phí cho các hoán vị thứ tự join khác nhau và chọn thứ tự tạo ra ít dữ liệu trung gian nhất, đồng thời tự quyết định bảng nào đóng vai trò **Build side** (nạp vào RAM để dựng bảng băm) và bảng nào làm **Probe side** (stream qua để đối chiếu).
-    
+- **Giải pháp:** CBO tính toán chi phí cho các hoán vị thứ tự join khác nhau và chọn thứ tự tạo ra ít dữ liệu trung gian nhất, đồng thời tự quyết định bảng nào đóng vai trò **Build side** và bảng nào làm **Probe side**.
+	- **Build side**: bảng dùng để **xây hash table** trong RAM (nên là bảng nhỏ).
+	- **Probe side**: bảng được **duyệt từng dòng**; mỗi dòng sẽ tra vào hash table để tìm dòng khớp (nên là bảng lớn).
+
 - **Cấu hình (`optimizer.join-reordering-strategy` hoặc session `join_reordering_strategy`):**
     
     - `AUTOMATIC` _(Mặc định)_: Kích hoạt tối ưu thứ tự join tự động hoàn toàn. Nếu bảng thiếu statistics hoặc không tính được chi phí, Trino tự động lùi về chế độ `ELIMINATE_CROSS_JOINS`.
@@ -24,11 +26,14 @@
 
 Trino thực hiện phép Join bằng thuật toán **Hash Join**, chia dữ liệu giữa các Worker theo một trong hai chiến lược:
 
-|**Tiêu chí**|**Broadcast Join (BROADCAST)**|**Partitioned Join (PARTITIONED)**|
-|---|---|---|
-|**Cơ chế phân phối**|Nhân bản (_replicate_) **toàn bộ** bảng Build side tới tất cả Worker node; mỗi node dựng một bảng băm (hash table) giống hệt nhau.|Băm (_hash_) khóa join của **cả hai bảng** và chia lại qua mạng; mỗi node chỉ giữ và dựng hash table cho một phần dữ liệu.|
-|**Ưu điểm**|Rất nhanh khi bảng Build nhỏ hơn nhiều so với bảng Probe (không tốn băng thông mạng xáo trộn bảng lớn).|Xử lý được các phép join cực lớn vì dữ liệu được chia đều vào **tổng RAM phân tán của toàn cụm**.|
-|**Nhược điểm**|Toàn bộ bảng Build (sau khi lọc) phải nằm vừa trong RAM của **từng node đơn lẻ**.|Chậm hơn Broadcast do tốn chi phí truyền mạng cả hai bảng để phân mảnh lại.|
+| **Tiêu chí**         | **Broadcast Join (BROADCAST)**                                                                                                     | **Partitioned Join (PARTITIONED)**                                                                                         |
+| -------------------- | ---------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
+| **Cơ chế phân phối** | Nhân bản (_replicate_) **toàn bộ** bảng Build side tới tất cả Worker node; mỗi node dựng một bảng băm (hash table) giống hệt nhau. | Băm (_hash_) khóa join của **cả hai bảng** và chia lại qua mạng; mỗi node chỉ giữ và dựng hash table cho một phần dữ liệu. |
+| **Ưu điểm**          | Rất nhanh khi bảng Build nhỏ hơn nhiều so với bảng Probe (không tốn băng thông mạng xáo trộn bảng lớn).                            | Xử lý được các phép join cực lớn vì dữ liệu được chia đều vào **tổng RAM phân tán của toàn cụm**.                          |
+| **Nhược điểm**       | Toàn bộ bảng Build (sau khi lọc) phải nằm vừa trong RAM của **từng node đơn lẻ**.                                                  | Chậm hơn Broadcast do tốn chi phí truyền mạng cả hai bảng để phân mảnh lại.                                                |
+
+>_Trong một node:_ `hash(key) & (2^k − 1)`, với 2^k ≥ số dòng build side.
+>_Giữa các node:_  `hash(key) % số node`  (shuffle) ->  `hash(key) % số_partition`.
 
 - **Cấu hình (`join-distribution-type` hoặc session `join_distribution_type`):**
     
