@@ -71,12 +71,12 @@ Xem các bước này bằng: `df.explain(mode="extended")`
 
 Một vài luật nó tự áp dụng:
 
-|Luật|Ý nghĩa|
-|---|---|
-|**Predicate pushdown**|Đẩy `WHERE` xuống sát nguồn dữ liệu. Với Parquet, Spark có thể bỏ qua cả khối dữ liệu không thỏa điều kiện|
-|**Column pruning**|Chỉ đọc những cột thật sự được dùng|
-|**Constant folding**|Tính sẵn biểu thức hằng, ví dụ `1 + 2` thành `3`|
-|**Join reordering, chọn chiến lược join**|Broadcast join, sort-merge join hay shuffle hash join|
+| Luật                                      | Ý nghĩa                                                                                                    |
+| ----------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
+| **Predicate pushdown**                    | Đẩy `WHERE` xuống sát nguồn dữ liệu. Với Parquet, Spark có thể bỏ qua cả khối dữ liệu không thỏa điều kiện |
+| **Column pruning**                        | Chỉ đọc những cột thật sự được dùng                                                                        |
+| **Constant folding**                      | Tính sẵn biểu thức hằng, ví dụ `1 + 2` thành `3`                                                           |
+| **Join reordering, chọn chiến lược join** | Broadcast join, sort-merge join hay shuffle hash join                                                      |
 
 #### Tungsten: "cơ bắp" thực thi
 

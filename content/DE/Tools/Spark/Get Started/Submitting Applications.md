@@ -4,6 +4,13 @@
     
 - **Ưu điểm:** Cung cấp một giao diện chung (interface thống nhất), không cần thay đổi mã nguồn khi chuyển đổi giữa các loại cluster.
 
+```
+# Cùng một file app, chỉ đổi --master là chạy được ở môi trường khác
+spark-submit --master local[*]  app.py   # chạy thử trên laptop
+spark-submit --master yarn      app.py   # chạy trên Hadoop cluster
+spark-submit --master k8s://... app.py   # chạy trên Kubernetes
+```
+
 ## 2. BUNDLING DEPENDENCIES
 
 ### A. Dành cho Java / Scala
