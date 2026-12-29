@@ -4,8 +4,6 @@
 - **Delta Lake**: hợp nhất khi bạn dùng Databricks, Microsoft Fabric hoặc chủ yếu là Spark.
 - **Hudi**: mạnh nhất cho upsert/CDC dày đặc theo khóa và ingest gần real-time, đổi lại vận hành phức tạp hơn.
 
-Phần không có trích dẫn bên dưới là kiến thức nền của mình, chưa tra lại lần này.
-
 ### 1. Hiện trạng (cuối 2026)
 
 | |Iceberg|Delta Lake|Hudi|
